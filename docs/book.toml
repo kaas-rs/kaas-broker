@@ -8,7 +8,11 @@ src = "src"
 default-theme = "rust"
 git-repository-url = "https://github.com/kaas-rs/kaas-broker"
 edit-url-template = "https://github.com/kaas-rs/kaas-broker/edit/main/docs/{path}"
-additional-js = ["mermaid.min.js", "mermaid-init.js"]
+# kaas-rs-nav.* is the kaas-rs bar: a home link to kaas.rs and links to the
+# other kaas-rs sites, copied from kaas-rs/kaas-landing-page (mdbook/).
+# theme/favicon.svg is the kaas logo, which the bar shows too.
+additional-css = ["kaas-rs-nav.css"]
+additional-js = ["mermaid.min.js", "mermaid-init.js", "kaas-rs-nav.js"]
 
 [output.html.search]
 enable = true

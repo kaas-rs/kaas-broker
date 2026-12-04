@@ -14,6 +14,8 @@ it links here, but the two share no build — see [Publishing](#publishing).
 | `src/` | the book's chapters — Parts I–IV, plus `SUMMARY.md` (the table of contents) |
 | `book.toml` | mdbook config: `rust` default theme, search, fold nav, mermaid + linkcheck backends |
 | `mermaid.min.js`, `mermaid-init.js` | committed by `mdbook-mermaid install`; required by the build |
+| `kaas-rs-nav.js`, `kaas-rs-nav.css` | the kaas-rs bar: the kaas logo linking home to kaas.rs, and links to the other kaas-rs sites, pinned to the top of the sidebar. A copy — see [Publishing](#publishing) |
+| `theme/favicon.svg` | the kaas logo, replacing mdBook's favicon; the bar shows it too |
 | `perf-results/` | recorded benchmark reports, cited by Part IV's performance chapter; gitignored, so only on the machine that ran them |
 | `RELEASING.md` | canonical release procedure (Part IV links out to it) |
 | `book/` | build output, gitignored |
@@ -72,6 +74,16 @@ page deep-links to: `index.html` and `getting-started.html`. Nothing on the
 landing side can notice a rename here — an absolute link just starts
 404ing — so the CI `docs` job asserts both survive the build. If you rename
 a top-level entry point, update the landing page in the same breath.
+
+**The kaas-rs bar** links the other way. `kaas-rs-nav.js` and
+`kaas-rs-nav.css` pin a block to the top of the sidebar — the kaas logo
+linking home to <https://kaas.rs/>, then the broker book, the kaas-lib book,
+the project directory and the GitHub org — and put the logo among the menu
+bar's buttons. kaas.rs and the kaas-lib book carry the same links, so the
+three sites read as one. Both files are copies: the canonical ones live in
+`mdbook/` in kaas-landing-page, so edit them there and copy them into this
+book and kaas-lib's. They link only to site roots and `kaas.rs/#projects`,
+never deep pages.
 
 ## Writing conventions
 
