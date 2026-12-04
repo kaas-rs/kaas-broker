@@ -57,6 +57,7 @@ fn entry(pid: i64, commit: bool, topic: &str, partitions: Vec<i32>) -> MarkerEnt
             topic: topic.to_owned(),
             partitions,
         }],
+        txn_seq: 0,
     }
 }
 
@@ -167,6 +168,7 @@ async fn multi_partition_in_single_marker() {
                         partitions: vec![5],
                     },
                 ],
+                txn_seq: 0,
             },
         )
         .unwrap();

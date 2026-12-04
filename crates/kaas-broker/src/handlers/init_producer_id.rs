@@ -44,6 +44,7 @@ use parking_lot::Mutex;
 
 use super::principal_from;
 use crate::broker::Broker;
+use crate::txn_markers::Driven;
 
 /// `NOT_COORDINATOR` — gh #91 routing miss.
 pub const ERR_NOT_COORDINATOR: i16 = 16;
@@ -188,16 +189,14 @@ impl InitProducerIdHandler {
                 return self.fresh_pid().await;
             }
         };
-        let broker_for_alloc = self.broker.clone();
-        let id = txn_id.to_owned();
-        let outcome = self
-            .broker
-            .txn_store_io(&store, move |s| {
-                s.init_producer_id(&id, timeout_ms, expected, move || {
-                    broker_for_alloc.next_producer_id()
-                })
-            })
-            .await;
+        let mut outcome = self.init(&store, txn_id, timeout_ms, expected).await;
+        // The previous transaction is still finishing (gh #348): help it
+        // along, and answer for real if that was all it needed.
+        if matches!(outcome, Err(TxnStateError::Concurrent))
+            && crate::txn_markers::drive(&self.broker, &store, txn_id).await == Driven::Complete
+        {
+            outcome = self.init(&store, txn_id, timeout_ms, expected).await;
+        }
         match outcome {
             Ok(InitPidOutcome::Ready { pid, epoch }) => {
                 // `epoch == 0` covers two cases — first-ever alloc, and
@@ -220,6 +219,24 @@ impl InitProducerIdHandler {
             }
             Err(err) => error_response(map_store_error(&err)),
         }
+    }
+
+    async fn init(
+        &self,
+        store: &Arc<TxnStateStore>,
+        txn_id: &str,
+        timeout_ms: i32,
+        expected: Option<(i64, i16)>,
+    ) -> Result<InitPidOutcome, TxnStateError> {
+        let broker_for_alloc = self.broker.clone();
+        let id = txn_id.to_owned();
+        self.broker
+            .txn_store_io(store, move |s| {
+                s.init_producer_id(&id, timeout_ms, expected, move || {
+                    broker_for_alloc.next_producer_id()
+                })
+            })
+            .await
     }
 
     /// gh #30: fence locally + broadcast to peers via the outbound
@@ -248,48 +265,27 @@ impl InitProducerIdHandler {
     }
 
     /// Finish the abort a rejoin started on an `Ongoing` transaction
-    /// (gh #201): fence the old session, then write its ABORT markers
-    /// at the bumped epoch and complete — EndTxn's prepare → dispatch →
-    /// complete order (gh #225).
+    /// (gh #201): fence the old session, then drive its ABORT markers at
+    /// the bumped epoch — EndTxn's prepare → markers → complete order
+    /// (gh #225, gh #348).
     ///
     /// The fence comes first so the outgoing session can't land
-    /// another data batch behind the marker. Inline dispatch is only
+    /// another data batch behind the marker. Driving inline is only
     /// for latency: the entry is already `PrepareAbort` with its list
-    /// intact, so a failure here is left to the marker reconcile, and
-    /// the producer's retry reads `CONCURRENT_TRANSACTIONS` until it
-    /// lands.
+    /// intact, so what isn't done here is left to the producer's retry and
+    /// the marker reconcile, and the retry reads `CONCURRENT_TRANSACTIONS`
+    /// until it completes.
     async fn abort_fenced_txn(&self, store: &Arc<TxnStateStore>, abort: PendingMarkerDispatch) {
         self.fence(abort.pid, abort.epoch).await;
-        let dispatched = crate::txn_markers::dispatch_markers(
-            &self.broker,
-            &abort.txn_id,
-            abort.pid,
-            abort.epoch,
-            false,
-            &abort.partitions,
-        )
-        .await;
-        if let Err(code) = dispatched {
+        if let Driven::Failed(code) =
+            crate::txn_markers::drive(&self.broker, store, &abort.txn_id).await
+        {
             tracing::warn!(
                 txn_id = %abort.txn_id,
                 producer_id = abort.pid,
                 error_code = code,
-                "InitProducerId: ABORT dispatch for the fenced transaction incomplete; \
+                "InitProducerId: ABORT markers for the fenced transaction incomplete; \
                  left in PrepareAbort for the marker reconcile (gh #225)",
-            );
-            return;
-        }
-        let (id, pid, epoch) = (abort.txn_id.clone(), abort.pid, abort.epoch);
-        let completed = self
-            .broker
-            .txn_store_io(store, move |s| s.complete_end_txn(&id, pid, epoch, false))
-            .await;
-        if let Err(err) = completed {
-            tracing::warn!(
-                txn_id = %abort.txn_id,
-                %err,
-                "InitProducerId: ABORT markers placed but completing the fenced \
-                 transaction failed; the marker reconcile will retry",
             );
         }
     }

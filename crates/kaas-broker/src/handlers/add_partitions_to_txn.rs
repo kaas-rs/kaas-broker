@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 
 use super::principal_from;
 use crate::broker::Broker;
+use crate::txn_markers::{drive, Driven};
 
 const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const ERR_INVALID_REQUEST: i16 = 42;
@@ -191,14 +192,22 @@ impl AddPartitionsToTxnHandler {
                 partitions: t.partitions.clone(),
             })
             .collect();
-        let txn_id = req.transactional_id.clone();
-        let (pid, epoch) = (req.producer_id, req.producer_epoch);
-        let added = self
-            .broker
-            .txn_store_io(store, move |s| {
+        let add = || {
+            let (txn_id, additions) = (req.transactional_id.clone(), additions.clone());
+            let (pid, epoch) = (req.producer_id, req.producer_epoch);
+            self.broker.txn_store_io(store, move |s| {
                 s.add_partitions(&txn_id, pid, epoch, &additions, now_ms())
             })
-            .await;
+        };
+        let mut added = add().await;
+        // The previous transaction is still finishing: its markers aren't all
+        // on their partitions yet (gh #348). Help it along, and answer for
+        // real if that was all it needed; otherwise the producer retries.
+        if matches!(added, Err(TxnStateError::Concurrent))
+            && drive(&self.broker, store, &req.transactional_id).await == Driven::Complete
+        {
+            added = add().await;
+        }
         match added {
             Ok(()) => 0,
             Err(e) => map_store_error(&e),
@@ -251,7 +260,7 @@ fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::topic_registry::TopicRegistry;
     use kaas_storage::{MemoryStorage, StorageEngine};
@@ -305,7 +314,7 @@ mod tests {
         w.freeze()
     }
 
-    async fn call(
+    pub(crate) async fn call(
         h: &AddPartitionsToTxnHandler,
         req: &add_partitions_to_txn::Request,
     ) -> add_partitions_to_txn::Response {

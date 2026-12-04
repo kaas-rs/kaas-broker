@@ -1,39 +1,37 @@
 //! EndTxn handler (key 26, v0–v3).
 //!
-//! Four steps, in this order, and the order is the correctness
-//! property (gh #225, gh #318):
+//! Prepare, then drive the markers, in this order, and the order is the
+//! correctness property (gh #225, gh #318, gh #348):
 //!
 //! 1. Validate ownership + (pid, epoch), then **prepare** the txn via
 //!    [`TxnStateStore::prepare_end_txn`] — `Ongoing → Prepare{Commit,
 //!    Abort}`, keeping the partition list on the persisted entry.
-//! 2. **Settle** the staged offsets via
-//!    [`TxnStateStore::settle_offsets`], which fires the [`TxnOffsetHook`]
-//!    that materialises or discards them. A failed offset write leaves the
-//!    entry prepared, before any marker has been placed.
-//! 3. Place a COMMIT / ABORT marker for every partition in that list.
-//!    Partitions this broker leads get a [`build_control_batch`]
-//!    control batch appended with `acks = -1`; peer-led partitions get
-//!    a marker-queue entry on the shared PVC, which the peer's
-//!    `MarkerWatcher` retries until applied (gh #175).
-//! 4. Only once every marker is durable, **complete** via
-//!    [`TxnStateStore::complete_end_txn`] — `Prepare* → Complete*`,
-//!    clearing the list.
+//! 2. [`drive`] the markers: settle the staged offsets
+//!    ([`TxnStateStore::settle_offsets`], before any marker), append a
+//!    [`build_control_batch`] control batch with `acks = -1` to every
+//!    partition this broker leads, and queue the rest in their leaders'
+//!    inboxes on the shared PVC (gh #175).
+//! 3. The transaction **completes** only once every peer has acknowledged
+//!    its markers (gh #348), which may be later: the producer's next
+//!    request, or the reconcile, finishes it. Until then the producer's next
+//!    transaction is refused with `CONCURRENT_TRANSACTIONS`, as Apache's is
+//!    while it's in `PrepareCommit`.
 //!
-//! If step 2 or 3 fails the handler returns a retriable
+//! EndTxn answers 0 once step 2 is done: the outcome is decided and every
+//! marker is durable somewhere. If step 2 fails it answers a retriable
 //! error and the entry stays in `Prepare*` with its list intact, so the
-//! producer's retry re-drives the identical dispatch set. Before
-//! gh #225 the state advanced to `Complete*` first, the list was
-//! cleared, dispatch failures were logged and swallowed, and EndTxn
-//! answered success regardless — leaving `read_committed` consumers
-//! with a permanently pinned LSO and nothing able to notice.
+//! producer's retry re-drives the identical dispatch set. Before gh #225
+//! the state advanced to `Complete*` first, the list was cleared, dispatch
+//! failures were logged and swallowed, and EndTxn answered success
+//! regardless — leaving `read_committed` consumers with a permanently
+//! pinned LSO and nothing able to notice.
 //!
 //! `acks = -1` for local marker dispatch: control markers commit
 //! transactions, so they must be durable before we ack the producer.
 //!
 //! [`TxnStateStore::prepare_end_txn`]: kaas_coordinator::TxnStateStore::prepare_end_txn
 //! [`TxnStateStore::settle_offsets`]: kaas_coordinator::TxnStateStore::settle_offsets
-//! [`TxnStateStore::complete_end_txn`]: kaas_coordinator::TxnStateStore::complete_end_txn
-//! [`TxnOffsetHook`]: kaas_coordinator::TxnOffsetHook
+//! [`drive`]: crate::txn_markers::drive
 //! [`build_control_batch`]: crate::control_batch::build_control_batch
 
 use std::sync::Arc;
@@ -48,7 +46,7 @@ use parking_lot::Mutex;
 
 use super::principal_from;
 use crate::broker::Broker;
-use crate::txn_markers::ERR_COORDINATOR_NOT_AVAILABLE;
+use crate::txn_markers::{Driven, ERR_COORDINATOR_NOT_AVAILABLE};
 
 const ERR_INVALID_REQUEST: i16 = 42;
 const ERR_NOT_COORDINATOR: i16 = 16;
@@ -121,7 +119,7 @@ impl EndTxnHandler {
     /// Two-phase EndTxn (gh #225).
     ///
     /// ```text
-    /// prepare  →  dispatch every marker  →  complete
+    /// prepare  →  drive: settle, place or queue every marker  →  0
     ///                     │
     ///                     └─ any failure: stay in Prepare*, return a
     ///                        retriable code, producer retry re-drives
@@ -137,9 +135,9 @@ impl EndTxnHandler {
     /// partition's LSO forever — not just for the lost transaction, but
     /// for every committed record written after it.
     ///
-    /// So: never complete before the markers are durable, and never
-    /// answer success for a transaction whose markers we could not
-    /// place.
+    /// So: never complete before the markers are on their partitions, and
+    /// never answer success for a transaction whose markers we could not
+    /// place or queue.
     async fn transition_and_dispatch(&self, req: &end_txn::Request) -> i16 {
         let store = match self.broker.txn_state() {
             Some(s) => s,
@@ -147,19 +145,12 @@ impl EndTxnHandler {
         };
         let txn_id = req.transactional_id.clone();
         let (pid, epoch, commit) = (req.producer_id, req.producer_epoch, req.committed);
-        // Slot writes and offset writes, under the store's global mutex, so not
-        // on a worker (gh #328).
+        // A slot write under the store's global mutex, so not on a worker
+        // (gh #328).
         let prepared = self
             .broker
             .txn_store_io(&store, move |s| {
-                let outcome = s.prepare_end_txn(&txn_id, pid, epoch, commit)?;
-                // Offsets before markers (gh #318): a failed offset write answers
-                // retriably, and with no markers placed the retry doesn't
-                // re-append them.
-                if outcome.transition_fired {
-                    s.settle_offsets(&txn_id, pid, epoch, commit)?;
-                }
-                Ok(outcome)
+                s.prepare_end_txn(&txn_id, pid, epoch, commit)
             })
             .await;
         let outcome = match prepared {
@@ -171,37 +162,9 @@ impl EndTxnHandler {
         if !outcome.transition_fired {
             return 0;
         }
-        let dispatched = crate::txn_markers::dispatch_markers(
-            &self.broker,
-            &req.transactional_id,
-            req.producer_id,
-            req.producer_epoch,
-            req.committed,
-            &outcome.partitions,
-        )
-        .await;
-        if let Err(code) = dispatched {
-            // Entry stays in Prepare* with its partition list intact.
-            // The producer's retry re-drives the identical dispatch set.
-            tracing::warn!(
-                txn_id = %req.transactional_id,
-                producer_id = req.producer_id,
-                error_code = code,
-                "EndTxn: marker dispatch incomplete; transaction left in Prepare \
-                 state for retry rather than acked as complete (gh #225)",
-            );
-            return code;
-        }
-        let txn_id = req.transactional_id.clone();
-        let completed = self
-            .broker
-            .txn_store_io(&store, move |s| {
-                s.complete_end_txn(&txn_id, pid, epoch, commit)
-            })
-            .await;
-        match completed {
-            Ok(()) => 0,
-            Err(e) => map_store_error(&e),
+        match crate::txn_markers::drive(&self.broker, &store, &req.transactional_id).await {
+            Driven::Complete | Driven::Waiting => 0,
+            Driven::Failed(code) => code,
         }
     }
 }
@@ -699,7 +662,8 @@ mod tests {
         b.install_marker_queue(kaas_coordinator::MarkerQueue::open(t.path()).unwrap());
         let inbox = kaas_coordinator::marker_queue_dir(t.path()).join("to-kaas-1");
         kaas_coordinator::atomic_write::create_dir_all_durable(&inbox).unwrap();
-        let fifo = inbox.join(format!("{pid}-{epoch}.json.tmp"));
+        let stem = kaas_coordinator::instance_stem(pid, epoch, 1);
+        let fifo = inbox.join(format!("{stem}.json.tmp"));
         let made = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()

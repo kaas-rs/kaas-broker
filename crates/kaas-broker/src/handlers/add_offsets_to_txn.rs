@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 
 use super::principal_from;
 use crate::broker::Broker;
+use crate::txn_markers::{drive, Driven};
 
 const ERR_INVALID_REQUEST: i16 = 42;
 const ERR_NOT_COORDINATOR: i16 = 16;
@@ -55,14 +56,22 @@ impl Handler for AddOffsetsToTxnHandler {
             Some(code) => code,
             None => match self.broker.txn_state() {
                 Some(store) => {
-                    let (txn_id, group_id) = (req.transactional_id.clone(), req.group_id.clone());
-                    let (pid, epoch) = (req.producer_id, req.producer_epoch);
-                    let added = self
-                        .broker
-                        .txn_store_io(&store, move |s| {
+                    let add = || {
+                        let (txn_id, group_id) =
+                            (req.transactional_id.clone(), req.group_id.clone());
+                        let (pid, epoch) = (req.producer_id, req.producer_epoch);
+                        self.broker.txn_store_io(&store, move |s| {
                             s.add_offsets_to_txn(&txn_id, pid, epoch, &group_id, now_ms())
                         })
-                        .await;
+                    };
+                    let mut added = add().await;
+                    // The previous transaction is still finishing (gh #348).
+                    if matches!(added, Err(TxnStateError::Concurrent))
+                        && drive(&self.broker, &store, &req.transactional_id).await
+                            == Driven::Complete
+                    {
+                        added = add().await;
+                    }
                     match added {
                         Ok(()) => 0,
                         Err(e) => map_store_error(&e),

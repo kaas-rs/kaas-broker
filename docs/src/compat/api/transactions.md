@@ -40,7 +40,8 @@ Four facts are shared by everything below:
   `INVALID_PRODUCER_EPOCH` 47). A client that predates code 90 gets 47
   instead, as Apache's KIP-588 down-conversion does: InitProducerId below
   v4, and AddPartitionsToTxn, AddOffsetsToTxn and EndTxn below v2
-  (gh #285). Transition already in flight →
+  (gh #285). Transition already in flight, including a previous
+  transaction whose markers aren't all on their partitions yet (gh #348) →
   `CONCURRENT_TRANSACTIONS` (51); store not yet wired at boot →
   `COORDINATOR_NOT_AVAILABLE` (15, retryable); empty `transactional.id`
   → `INVALID_REQUEST` (42); invalid transition → `INVALID_TXN_STATE`
@@ -173,9 +174,13 @@ up to stays prepared for the reconcile.
 **Handling** — after the shared gates, the store unions the requested
 `(topic, partition)` tuples into the entry's partition list. Validation
 order matches Apache: missing entry → 49, PID mismatch → 49, epoch
-mismatch → 90, `Prepare*` in flight → 51. From `Empty` or a `Complete*`
-state the entry transitions to `Ongoing` and **stamps `ongoingSinceMs`**
-— the timeout reaper's deadline clock. Re-adding already-recorded
+mismatch → 90, `Prepare*` in flight → 51. `Prepare*` is what the previous
+transaction is in until every partition's marker is acknowledged (gh
+#348), so the handler first tries to finish it, and only answers 51 if it
+can't yet. The Java producer retries that within 20 ms. From `Empty` or a
+`Complete*` state the entry transitions to `Ongoing`, **stamps
+`ongoingSinceMs`** — the timeout reaper's deadline clock — and takes the
+next transaction number. Re-adding already-recorded
 partitions with no state change is an idempotent no-op (no slot-file
 rewrite). The v0–v3 response has no top-level error field, so a
 top-level rejection (wrong coordinator, empty id, boot window) is
@@ -250,19 +255,7 @@ keeping the client-visible contract.
 dispatch → complete**, Apache's own shape. `prepare_end_txn` moves
 `Ongoing → Prepare{Commit,Abort}`, deliberately retaining the
 partition and group lists — the durable record of which markers still
-owe a write. Marker dispatch then splits by partition leader (from
-`assignment.json` via the broker `Coordinator`): **self-led
-partitions** get the COMMIT/ABORT control batch built and appended
-directly with `acks = -1`, *before* any queue writes, so a coordinator
-crash mid-dispatch never loses the local marker; **peer-led
-partitions** get one queue file per target broker under
-`/data/__cluster/marker_queue/to-<broker>/<pid>-<epoch>.json` — a
-durably written queue entry is the durability boundary for a peer
-partition, since the peer's `MarkerWatcher` (2 s poll) retries until
-the marker applies, and forwards it to the partition's current leader
-if the partition moved before the peer read it (gh #316). Only once every marker is durable does
-`complete_end_txn` run: `Prepare* → Complete*`, lists cleared,
-`ongoingSinceMs` zeroed. The offsets come first of all, right after the prepare:
+owe a write. The offsets come first of all, right after the prepare:
 the hook fires per recorded group (commit materialises the offsets
 `TxnOffsetCommit` staged, abort discards them), so a failing offset write places
 no markers (gh #318). That's safe because `Prepare*` already decided the direction.
@@ -270,27 +263,56 @@ The cost: while the write keeps failing, for instance on a full control-plane vo
 no marker lands, so `read_committed` consumers of those partitions wait on the LSO
 until it heals.
 A group that has moved off this broker drops its staged offsets instead of writing
-them. Any dispatch failure, or a commit's offset write failing, answers the retriable
-`COORDINATOR_NOT_AVAILABLE` (15) and leaves the entry prepared. A producer retry
-or the 10 s marker reconcile re-derives the identical dispatch set and finishes
-the job. The reconcile also reaches a prepared transaction with no partitions,
-such as an offsets-only one whose producer has gone.
+them.
+
+Marker dispatch then splits by partition leader (from `assignment.json`
+via the broker `Coordinator`): **self-led partitions** get the
+COMMIT/ABORT control batch built and appended directly with `acks = -1`,
+*before* any queue writes, so a coordinator crash mid-dispatch never
+loses the local marker; **peer-led partitions** get one queue file per
+target broker under
+`/data/__cluster/marker_queue/to-<broker>/<pid>-<epoch>-t<n>.json`, where
+`n` numbers the transaction. The peer's `MarkerWatcher` polls every 50 ms,
+appends the marker, forwards it to the partition's current leader if the
+partition moved before the peer read it (gh #316), and acknowledges it.
+`EndTxn` answers 0 once every marker is appended or queued.
+
+The transaction **completes** (`Prepare* → Complete*`, lists cleared,
+`ongoingSinceMs` zeroed) only once every queued marker is acknowledged
+and no live broker's inbox still holds a copy of the entry (gh #348). A
+transaction whose partitions this broker leads completes inside `EndTxn`.
+Otherwise the producer's next `AddPartitionsToTxn`, `AddOffsetsToTxn` or
+`InitProducerId` finishes it, answering `CONCURRENT_TRANSACTIONS` (51)
+while it can't yet, and the 10 s reconcile finishes it if the producer has
+gone. A marker unacknowledged for 10 s is queued again for whichever
+broker leads its partition then.
+
+Any dispatch failure, or a commit's offset write failing, answers the
+retriable `COORDINATOR_NOT_AVAILABLE` (15) and leaves the entry prepared.
+A producer retry or the reconcile re-derives the identical dispatch set
+and finishes the job. The reconcile also reaches a prepared transaction
+with no partitions, such as an offsets-only one whose producer has gone.
 
 A retried `EndTxn` in the matching `Complete*` state is answered
 idempotently (error 0, no second marker); a direction mismatch or
 `EndTxn` against `Empty` returns `INVALID_TXN_STATE` (48); an epoch
 mismatch returns `PRODUCER_FENCED`.
-The queue file name makes producer retries overwrite rather than pile
-up.
+A retry while the entry is prepared doesn't queue anything again once
+the markers are out; one after a failed dispatch overwrites the same
+queue files.
 
 **Deviations from Apache 3.7**:
 
-- **Peer markers are applied asynchronously.** Apache's coordinator
-  drives `WriteTxnMarkers` RPCs and completes the transaction when every
-  marker is *written to the partition log*; kaas completes once the
-  queue entries land, so `read_committed` visibility (LSO advance) on
-  peer-led partitions trails the `commitTransaction()` return by up to
-  the 2 s poll, plus one poll per forward if the partition moved.
+- **Peer markers travel a queue on the shared volume.** Apache's
+  coordinator sends `WriteTxnMarkers` RPCs; kaas writes the queue file
+  and the peer polls for it, so `read_committed` visibility (LSO advance)
+  on peer-led partitions trails the `commitTransaction()` return by up to
+  the 50 ms poll, plus one poll per forward if the partition moved. The
+  transaction completes when the markers are on the partitions, as in
+  Apache, so the producer's next transaction waits that long too.
+- **Rolling upgrade.** A broker on a release before gh #348 doesn't
+  acknowledge markers, so the coordinator counts its markers as placed
+  once queued, as before, and doesn't wait for them.
 - `CoordinatorEpoch` in emitted markers is always 0 (kaas tracks no txn
   coordinator epoch distinct from the assignment epoch); consumers do
   not act on the field.
@@ -298,7 +320,8 @@ up.
 **Source**: `crates/kaas-broker/src/handlers/end_txn.rs` (handler),
 `crates/kaas-codec/src/api/end_txn.rs` (codec),
 `crates/kaas-broker/src/control_batch.rs` (marker batch),
-`crates/kaas-broker/src/txn_markers.rs` (shared dispatch + reconcile),
+`crates/kaas-broker/src/txn_markers.rs` (`drive`: dispatch, acks and
+completion, shared with the reconcile),
 `crates/kaas-coordinator/src/txn_state.rs` (`prepare_end_txn` /
 `complete_end_txn`),
 `crates/kaas-coordinator/src/marker_queue.rs` +
@@ -313,7 +336,13 @@ overwrite-on-retry tests in `crates/kaas-coordinator/src/marker_queue.rs`;
 the forwarding tests in `crates/kaas-broker/src/txn_markers.rs` (a marker
 queued for a partition's old leader reaches the new one, for commit and
 abort, and one read before the first assignment load is kept) and the
-claim tests in `crates/kaas-broker/src/marker_watcher.rs`;
+claim tests in `crates/kaas-broker/src/marker_watcher.rs`; the gh #348
+two-broker tests in `crates/kaas-broker/src/txn_markers.rs` (the next
+transaction gets 51 until the peer has acknowledged the marker, then 0;
+a marker found after its transaction completed is dropped; a peer that
+doesn't ack isn't waited for; a live copy holds the transaction and a
+dead broker's doesn't; an unacknowledged marker is queued again for the
+new leader) and the ack tests in `crates/kaas-broker/src/marker_watcher.rs`;
 `bins/kaas/tests/eos_v2.rs` (commit path visible to `read_committed`,
 abort path populates `AbortedTransactions[]`).
 

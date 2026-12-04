@@ -24,8 +24,8 @@ pub use manager::{
     TxnAssignmentSource,
 };
 pub use marker_queue::{
-    claimed_name, forwarded_name, is_claimed, marker_queue_dir, MarkerEntry, MarkerQueue,
-    MARKER_QUEUE_DIR_NAME,
+    ack_name, belongs_to, claimed_name, forwarded_name, grouped, instance_stem, is_claimed,
+    marker_queue_dir, partition_set, MarkerAck, MarkerEntry, MarkerQueue, MARKER_QUEUE_DIR_NAME,
 };
 pub use offset_store::{group_id_fits, offset_key, parse_offset_key, FetchSpec, OffsetStore};
 pub use txn_state::{

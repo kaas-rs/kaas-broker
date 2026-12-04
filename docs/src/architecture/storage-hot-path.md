@@ -200,7 +200,9 @@ rebuild it without new evidence.
         kaas-0.json               ── per-broker producer-ID block high-water
     marker_queue/
         to-kaas-1/                ── per-broker txn marker inbox
-            <pid>-<epoch>.json
+            <pid>-<epoch>-t<n>.json  ── n numbers the transaction
+        acks/                     ── markers a broker has appended
+        ackers/                   ── brokers that write acks
     __consumer_offsets/
         <group_id>.json           ── per-group offset file
 
@@ -491,7 +493,7 @@ ownership](./file-handles.md).
   `crates/kaas-storage/src/cleaner.rs`; the interval loop and the
   leadership gate: `bins/kaas/src/main.rs`.
 - The producer-fence files and marker queue in the layout above belong
-  to the transaction machinery (gh #108 phase 2, gh #175) — see
+  to the transaction machinery (gh #108 phase 2, gh #175, gh #348) — see
   [Transactions & idempotence](./transactions.md).
 - Fixes worth reading before touching this path: the durable log-start
   advance and the full-volume exception (gh #311, gh #325), re-arming after

@@ -1,7 +1,7 @@
 //! Inbound COMMIT / ABORT marker dispatcher.
 //!
 //! Polls `<data_dir>/__cluster/marker_queue/to-<self_broker_id>/`
-//! every 2 s and applies each marker entry as a control-batch
+//! every 50 ms and applies each marker entry as a control-batch
 //! append on the partitions this broker leads (gh #175).
 //!
 //! Kaas's answer to Apache's `WriteTxnMarkers` RPC. Where Apache
@@ -10,20 +10,31 @@
 //! shared PVC and the leader reads + applies them. No new transport
 //! beyond what `FenceWatcher` already established.
 //!
+//! The transaction waits on this (gh #348): it stays prepared, and the
+//! producer's next one is refused with `CONCURRENT_TRANSACTIONS`, until
+//! every partition's marker is acknowledged. So the poll is short; an
+//! inbox that hasn't changed costs one attribute check on NFS. Once an
+//! entry's markers are appended, the watcher writes an ack (see
+//! `kaas_coordinator::marker_queue`) before it deletes the entry. It
+//! advertises that it does, once, when it starts.
+//!
 //! An entry is owed to its partitions, not to this broker (gh #316).
-//! `EndTxn` has already answered by the time it's read, so nothing
-//! upstream will send it again. A partition that moved since the
-//! coordinator wrote it is forwarded to the inbox of the broker that
-//! leads it now, and one that nobody leads yet stays in the file for the
-//! next tick. Only a partition whose topic is gone is dropped. Apache's
-//! marker channel does the same: it looks the leader up again and resends.
+//! A partition that moved since the coordinator wrote it is forwarded to
+//! the inbox of the broker that leads it now, and one that nobody leads
+//! yet stays in the file for the next tick. Only a partition whose topic
+//! is gone is dropped. Apache's marker channel does the same: it looks
+//! the leader up again and resends. A partition forwarded to a broker that
+//! doesn't write acks, one still on the previous release, is acknowledged
+//! here instead, as placed once queued.
+//!
+//! An entry whose transaction is no longer prepared is stale and is
+//! dropped unapplied (the applier says so): its transaction completed
+//! without it, and its marker would close the next transaction's records.
 //!
 //! The watcher claims each file before it reads it, by renaming it to a
-//! name only it writes (see `kaas_coordinator::marker_queue`). The
-//! coordinator writes `<pid>-<epoch>.json` again for the producer's next
-//! transaction, so without the claim a delete after the apply could take
-//! that next entry with it, and rewriting a partly applied file could
-//! overwrite it.
+//! name only it writes (see `kaas_coordinator::marker_queue`). Without the
+//! claim a delete after the apply could take a newer file of the same name
+//! with it, and rewriting a partly applied file could overwrite one.
 //!
 //! Idempotency: the file is deleted after successful application.
 //! A duplicate application (file replayed after a crash) just
@@ -35,19 +46,21 @@
 //! [`crate::txn_markers::BrokerMarkerApplier`].
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kaas_coordinator::{
-    claimed_name, forwarded_name, is_claimed, MarkerEntry, MarkerQueue, TxnTopic,
+    ack_name, claimed_name, forwarded_name, grouped, is_claimed, partition_set, MarkerAck,
+    MarkerEntry, MarkerQueue, TxnTopic,
 };
-use tokio::time::interval;
+use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-/// Default poll cadence — matches `FenceWatcher::DEFAULT_POLL`.
-pub const DEFAULT_POLL: Duration = Duration::from_secs(2);
+/// Default poll cadence. A transaction waits on it (gh #348), so it's much
+/// shorter than `FenceWatcher::DEFAULT_POLL`.
+pub const DEFAULT_POLL: Duration = Duration::from_millis(50);
 
 /// Applies a [`MarkerEntry`] to local storage, and says what's left of it.
 #[async_trait]
@@ -57,7 +70,7 @@ pub trait MarkerApplier: Send + Sync + 'static {
 
 /// What became of an entry's partitions. A partition in neither list is
 /// done: its marker is durable here, or its topic is gone. The watcher
-/// deletes the file once both lists are empty.
+/// acknowledges those, and deletes the file once both lists are empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use]
 pub struct ApplyOutcome {
@@ -66,6 +79,9 @@ pub struct ApplyOutcome {
     pub forward: Vec<(String, Vec<TxnTopic>)>,
     /// Partitions to try again next tick, kept in the file.
     pub keep: Vec<TxnTopic>,
+    /// The entry's transaction is no longer prepared, so nothing was
+    /// appended and nothing is acknowledged (gh #348).
+    pub stale: bool,
 }
 
 impl ApplyOutcome {
@@ -77,8 +93,16 @@ impl ApplyOutcome {
     /// Nothing is done: try every partition again next tick.
     pub fn retry(entry: &MarkerEntry) -> Self {
         Self {
-            forward: Vec::new(),
             keep: entry.partitions.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The transaction completed without this entry: drop it unapplied.
+    pub fn stale() -> Self {
+        Self {
+            stale: true,
+            ..Self::default()
         }
     }
 }
@@ -93,6 +117,8 @@ pub struct MarkerWatcher {
     poll: Duration,
     /// Makes claimed names unique within one process.
     claims: AtomicU64,
+    /// Whether this broker has said, in the queue, that it writes acks.
+    advertised: AtomicBool,
 }
 
 impl std::fmt::Debug for MarkerWatcher {
@@ -119,6 +145,7 @@ impl MarkerWatcher {
             applier,
             poll: DEFAULT_POLL,
             claims: AtomicU64::new(0),
+            advertised: AtomicBool::new(false),
         }
     }
 
@@ -134,6 +161,7 @@ impl MarkerWatcher {
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
         self.tick().await;
         let mut t = interval(self.poll);
+        t.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // Skip the immediate first tick `interval` always yields.
         t.tick().await;
         loop {
@@ -148,6 +176,18 @@ impl MarkerWatcher {
     /// can drive the watcher deterministically. Its file work is `tokio::fs`
     /// or the blocking pool, so it stays off the scheduler workers (gh #332).
     pub async fn tick(&self) {
+        if !self.advertised.load(Ordering::Relaxed) {
+            let (queue, me) = (self.queue.clone(), self.self_id.clone());
+            match tokio::task::spawn_blocking(move || queue.advertise_acks(&me)).await {
+                Ok(Ok(())) => self.advertised.store(true, Ordering::Relaxed),
+                Ok(Err(e)) => tracing::warn!(
+                    %e,
+                    "marker watcher: can't say this broker acknowledges markers; \
+                     coordinators treat its markers as placed once queued until it can"
+                ),
+                Err(e) => tracing::warn!(%e, "marker watcher: advertising acks panicked"),
+            }
+        }
         let mut entries = match tokio::fs::read_dir(&self.inbox).await {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -265,15 +305,45 @@ impl MarkerWatcher {
                 return;
             }
         };
-        let ApplyOutcome { forward, mut keep } = self.applier.apply(&entry).await;
+        let ApplyOutcome {
+            forward,
+            mut keep,
+            stale,
+        } = self.applier.apply(&entry).await;
+        let stem = entry.stem();
+        let acks = entry.txn_seq > 0 && !stale;
+
+        // Which forward targets acknowledge what they apply. Without an
+        // answer, nothing is forwarded this tick: guessing "no" would ack a
+        // marker nobody has appended, guessing "yes" could wait for an ack
+        // that never comes.
+        let mut ackers = None;
+        if acks
+            && forward
+                .iter()
+                .any(|(t, p)| !p.is_empty() && *t != self.self_id)
+        {
+            let queue = self.queue.clone();
+            match tokio::task::spawn_blocking(move || queue.ackers()).await {
+                Ok(Ok(a)) => ackers = Some(a),
+                Ok(Err(e)) => {
+                    tracing::warn!(%e, "marker watcher: can't list the brokers that ack; forwarding next tick")
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "marker watcher: listing the brokers that ack panicked")
+                }
+            }
+        }
 
         // Forward before the file shrinks, so a crash in between sends a
         // partition twice rather than not at all.
+        let mut forwarded = Vec::new();
+        let mut acked_for = Vec::new();
         for (target, partitions) in forward {
             if partitions.is_empty() {
                 continue;
             }
-            if target == self.self_id {
+            if target == self.self_id || (acks && ackers.is_none()) {
                 keep.extend(partitions);
                 continue;
             }
@@ -281,20 +351,26 @@ impl MarkerWatcher {
                 partitions: partitions.clone(),
                 ..entry.clone()
             };
-            let fwd_name = forwarded_name(&self.self_id, name, &partitions);
+            let fwd_name = forwarded_name(&self.self_id, name, &partitions, &stem);
             let (queue, to) = (self.queue.clone(), target.clone());
             let written =
                 tokio::task::spawn_blocking(move || queue.write_entry(&to, &fwd_name, &fwd))
                     .await
                     .unwrap_or_else(|e| Err(std::io::Error::other(e)));
             match written {
-                Ok(()) => tracing::info!(
-                    target = %target,
-                    pid = entry.producer_id,
-                    ?partitions,
-                    "marker watcher: forwarded markers for partitions that moved to their \
-                     leader"
-                ),
+                Ok(()) => {
+                    tracing::info!(
+                        target = %target,
+                        pid = entry.producer_id,
+                        ?partitions,
+                        "marker watcher: forwarded markers for partitions that moved to their \
+                         leader"
+                    );
+                    if ackers.as_ref().is_some_and(|a| !a.contains(&target)) {
+                        acked_for.extend(partitions.iter().cloned());
+                    }
+                    forwarded.extend(partitions);
+                }
                 Err(e) => {
                     tracing::warn!(
                         target = %target,
@@ -303,6 +379,45 @@ impl MarkerWatcher {
                          next tick"
                     );
                     keep.extend(partitions);
+                }
+            }
+        }
+
+        // Acknowledge before the file goes, so a crash in between applies a
+        // marker twice rather than never saying it's there. The transaction is
+        // still prepared while the file exists, so the second copy is harmless.
+        if acks {
+            let mut done = partition_set(&entry.partitions);
+            for x in partition_set(&keep)
+                .iter()
+                .chain(&partition_set(&forwarded))
+            {
+                done.remove(x);
+            }
+            done.extend(partition_set(&acked_for));
+            if !done.is_empty() {
+                let done = grouped(&done);
+                let ack = MarkerAck {
+                    transactional_id: entry.transactional_id.clone(),
+                    producer_id: entry.producer_id,
+                    producer_epoch: entry.producer_epoch,
+                    txn_seq: entry.txn_seq,
+                    commit: entry.commit,
+                    partitions: done.clone(),
+                };
+                let ack_file = ack_name(&stem, &self.self_id, name, &done);
+                let queue = self.queue.clone();
+                let written = tokio::task::spawn_blocking(move || queue.write_ack(&ack_file, &ack))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                if let Err(e) = written {
+                    tracing::warn!(
+                        file = %path.display(),
+                        %e,
+                        "marker watcher: can't acknowledge applied markers; the next tick \
+                         applies them again"
+                    );
+                    return;
                 }
             }
         }
@@ -385,6 +500,7 @@ mod tests {
                 topic: "t".to_owned(),
                 partitions: vec![0],
             }],
+            txn_seq: 0,
         }
     }
 
@@ -578,6 +694,7 @@ mod tests {
                     ApplyOutcome {
                         forward: vec![("kaas-1".to_owned(), parts(vec![1]))],
                         keep: parts(vec![2]),
+                        stale: false,
                     }
                 } else {
                     ApplyOutcome::done()
@@ -629,6 +746,7 @@ mod tests {
                 ApplyOutcome {
                     forward: vec![("no/such/broker".to_owned(), e.partitions.clone())],
                     keep: Vec::new(),
+                    stale: false,
                 }
             }
         }
@@ -685,5 +803,119 @@ mod tests {
         );
         assert!(stalled, "the pass never reached the read: proves nothing");
         assert_eq!(cap.calls.lock().len(), 1, "the entry must still be applied");
+    }
+
+    /// Splits an entry: partition 0 applied here, 1 forwarded to `kaas-1`,
+    /// 2 forwarded to `kaas-2`, 3 kept.
+    struct FourWays;
+    #[async_trait]
+    impl MarkerApplier for FourWays {
+        async fn apply(&self, e: &MarkerEntry) -> ApplyOutcome {
+            if e.partitions != parts(vec![0, 1, 2, 3]) {
+                return ApplyOutcome::done();
+            }
+            ApplyOutcome {
+                forward: vec![
+                    ("kaas-1".to_owned(), parts(vec![1])),
+                    ("kaas-2".to_owned(), parts(vec![2])),
+                ],
+                keep: parts(vec![3]),
+                stale: false,
+            }
+        }
+    }
+
+    fn acks(tmp: &std::path::Path) -> Vec<MarkerAck> {
+        let Ok(dir) = fs::read_dir(tmp.join("marker_queue/acks")) else {
+            return Vec::new();
+        };
+        dir.map(|e| serde_json::from_slice(&fs::read(e.unwrap().path()).unwrap()).unwrap())
+            .collect()
+    }
+
+    /// gh #348: what's done here is acknowledged, with the transaction it's
+    /// for; what's forwarded is left to the broker it went to if that broker
+    /// acknowledges, and acknowledged here if it doesn't; what's kept isn't
+    /// acknowledged yet. The watcher says it acks on its first tick.
+    #[tokio::test]
+    async fn done_partitions_are_acknowledged_and_the_rest_left_to_who_has_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = MarkerQueue::open(tmp.path()).unwrap();
+        q.advertise_acks("kaas-2").unwrap();
+        let w = watcher(&q, Arc::new(FourWays));
+        let mut e = entry(42, 3);
+        e.partitions = parts(vec![0, 1, 2, 3]);
+        e.txn_seq = 5;
+        q.enqueue("kaas-0", &e).unwrap();
+
+        w.tick().await;
+        assert!(q.ackers().unwrap().contains("kaas-0"), "advertised");
+        let got = acks(tmp.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].partitions, parts(vec![0, 1]));
+        assert_eq!((got[0].producer_id, got[0].txn_seq), (42, 5));
+        assert_eq!(q.list("kaas-1").unwrap().len(), 1);
+        assert!(q.list("kaas-1").unwrap()[0].0.ends_with("-42-3-t5.json"));
+        assert_eq!(q.list("kaas-2").unwrap().len(), 1);
+
+        w.tick().await;
+        let mut got: Vec<Vec<TxnTopic>> =
+            acks(tmp.path()).into_iter().map(|a| a.partitions).collect();
+        got.sort_by_key(|p| p[0].partitions.clone());
+        assert_eq!(got, [parts(vec![0, 1]), parts(vec![3])]);
+        assert!(q.list("kaas-0").unwrap().is_empty());
+    }
+
+    /// An entry from a coordinator older than gh #348 has no transaction
+    /// number and nobody waits for its ack, so none is written.
+    #[tokio::test]
+    async fn an_entry_without_a_transaction_number_is_not_acknowledged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = MarkerQueue::open(tmp.path()).unwrap();
+        let w = watcher(&q, Arc::new(Capturing::default()));
+        q.enqueue("kaas-0", &entry(42, 3)).unwrap();
+        w.tick().await;
+        assert!(q.list("kaas-0").unwrap().is_empty());
+        assert!(acks(tmp.path()).is_empty());
+    }
+
+    /// gh #348: the ack comes before the delete. If it can't be written the
+    /// entry stays, so its markers are appended again rather than never
+    /// acknowledged, which would hold the transaction prepared for good.
+    #[tokio::test]
+    async fn an_entry_whose_ack_fails_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let q = MarkerQueue::open(tmp.path()).unwrap();
+        fs::write(tmp.path().join("marker_queue/acks"), b"not a directory").unwrap();
+        let cap = Arc::new(Capturing::default());
+        let w = watcher(&q, cap.clone());
+        let mut e = entry(42, 3);
+        e.txn_seq = 1;
+        q.enqueue("kaas-0", &e).unwrap();
+        w.tick().await;
+        w.tick().await;
+        assert_eq!(q.list("kaas-0").unwrap().len(), 1);
+        assert_eq!(cap.calls.lock().len(), 2, "applied again on the next tick");
+    }
+
+    /// gh #348: a stale entry goes without an ack, and nothing is forwarded.
+    #[tokio::test]
+    async fn a_stale_entry_is_dropped_without_an_ack() {
+        struct Stale;
+        #[async_trait]
+        impl MarkerApplier for Stale {
+            async fn apply(&self, _: &MarkerEntry) -> ApplyOutcome {
+                ApplyOutcome::stale()
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let q = MarkerQueue::open(tmp.path()).unwrap();
+        let w = watcher(&q, Arc::new(Stale));
+        let mut e = entry(42, 3);
+        e.txn_seq = 1;
+        q.enqueue("kaas-0", &e).unwrap();
+        w.tick().await;
+        assert!(q.list("kaas-0").unwrap().is_empty());
+        assert!(acks(tmp.path()).is_empty());
     }
 }

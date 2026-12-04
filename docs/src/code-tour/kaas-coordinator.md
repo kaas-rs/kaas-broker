@@ -19,7 +19,8 @@ transactional offsets keyed by `(groupID, PID)` until EndTxn commits them).
 **Transaction side**: `txn_state.rs` (per-`transactional.id` entries,
 slot-sharded across `txn_state/slot-N.json`; all transitions are atomic
 slot-file rewrites), `marker_queue.rs` (cross-broker COMMIT/ABORT marker
-dispatch as files under `marker_queue/to-<broker>/`), `fence_log.rs`
+dispatch as files under `marker_queue/to-<broker>/`, and the peers' acks
+under `marker_queue/acks/`), `fence_log.rs`
 (cross-broker producer-epoch fence broadcast), plus the `atomic_write.rs`
 and `errors.rs` helpers. The architecture chapters on
 [transactions](../architecture/transactions.md) and

@@ -144,7 +144,16 @@ pub struct Broker {
     producer_id_counter: AtomicI64,
     /// Bounds [`Self::coordinator_io`] to [`COORDINATOR_IO_THREADS`].
     coordinator_io: Arc<Semaphore>,
+    /// One turn at a time per transaction for the marker driver (gh #348):
+    /// see [`Self::marker_turn`].
+    marker_turns: Vec<tokio::sync::Mutex<()>>,
+    /// Peers known to acknowledge queued markers (gh #348). A broker that
+    /// says so keeps doing so, so only the answer "yes" is kept.
+    acking_peers: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
+
+/// Stripes of [`Broker::marker_turn`].
+const MARKER_TURNS: usize = 64;
 
 /// How many coordinator file operations can hold a blocking-pool thread at
 /// once (gh #328). Half of tokio's default 512: these threads mostly wait on
@@ -222,7 +231,45 @@ impl Broker {
             // for clients that read uninitialised pid.
             producer_id_counter: AtomicI64::new(1),
             coordinator_io: Arc::new(Semaphore::new(COORDINATOR_IO_THREADS)),
+            marker_turns: (0..MARKER_TURNS)
+                .map(|_| tokio::sync::Mutex::new(()))
+                .collect(),
+            acking_peers: parking_lot::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// The lock a transaction's markers are driven under (gh #348). The
+    /// EndTxn handler, the producer's next request and the reconcile can all
+    /// drive the same prepared transaction, and one of them queuing a marker
+    /// while another completes the transaction would leave a copy to land
+    /// after the producer's next transaction has started. Striped, so
+    /// unrelated transactions rarely wait on each other.
+    pub fn marker_turn(&self, txn_id: &str) -> &tokio::sync::Mutex<()> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in txn_id.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let n = u64::try_from(MARKER_TURNS).unwrap_or(1);
+        let i = usize::try_from(h % n).unwrap_or(0);
+        &self.marker_turns[i]
+    }
+
+    /// Which of `peers` acknowledge queued markers (gh #348). Blocking: it
+    /// may list the queue's `ackers/`.
+    pub fn acking_peers(
+        &self,
+        queue: &MarkerQueue,
+        peers: impl IntoIterator<Item = String>,
+    ) -> std::io::Result<std::collections::HashSet<String>> {
+        let peers: Vec<String> = peers.into_iter().collect();
+        let mut known = self.acking_peers.lock().clone();
+        if peers.iter().any(|p| !known.contains(p)) {
+            let listed = queue.ackers()?;
+            self.acking_peers.lock().extend(listed.iter().cloned());
+            known.extend(listed);
+        }
+        Ok(peers.into_iter().filter(|p| known.contains(p)).collect())
     }
 
     /// Run coordinator file work off the scheduler workers (gh #328).

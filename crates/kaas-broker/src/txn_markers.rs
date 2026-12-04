@@ -1,35 +1,47 @@
-//! COMMIT / ABORT marker dispatch, shared by the `EndTxn` handler and
-//! the marker reconcile (gh #225).
+//! COMMIT / ABORT marker dispatch, shared by the `EndTxn` handler, the
+//! handlers that find a transaction still finishing, and the marker
+//! reconcile (gh #225, gh #348).
 //!
 //! A transaction that has been *prepared* owes every partition it
-//! touched a control batch. There are two ways that debt gets paid:
+//! touched a control batch. [`drive`] pays it, and three callers drive:
 //!
-//! - **Retry** — the producer re-sends `EndTxn`, the handler re-drives
-//!   the same dispatch set, and completes on success.
-//! - **Reconcile** — [`reconcile_pending_markers`] sweeps transactions
-//!   stuck in `Prepare*` and drives them to completion.
+//! - **EndTxn**, inline, so a commit doesn't wait for a sweep.
+//! - **The producer's next request.** `AddPartitionsToTxn`,
+//!   `AddOffsetsToTxn` and `InitProducerId` find the transaction still
+//!   prepared, drive it, and answer `CONCURRENT_TRANSACTIONS` if it's
+//!   still not done, which the producer retries within 20 ms.
+//! - **The reconcile** ([`reconcile_pending_markers`]), for the
+//!   transactions nothing else will come back for: the producer crashed,
+//!   gave up or was fenced, and a transaction the *reaper* prepared has
+//!   no producer at all. That's the "idempotent and driven to completion
+//!   by retry/reconcile" half of NFS substrate rule 2.
 //!
-//! Both are needed, and neither subsumes the other. Retry alone leaves
-//! a transaction prepared forever when the producer crashes, gives up,
-//! or is fenced — and a transaction the *reaper* prepared (a timeout)
-//! has no producer to retry at all. Reconcile alone would make every
-//! commit wait a full sweep interval. So the handler dispatches inline
-//! for latency and the sweep is the backstop that guarantees
-//! completion, which is the "idempotent and driven to completion by
-//! retry/reconcile" half of NFS substrate rule 2.
+//! **A transaction completes when its markers are on the partitions, not
+//! when they're queued (gh #348).** A peer's marker goes through the queue
+//! on the shared volume, and the peer acknowledges it once appended. Until
+//! every one is acknowledged the transaction stays prepared, as Apache's
+//! stays in `PrepareCommit` until every leader has answered its
+//! `WriteTxnMarkers`. Completing at the enqueue let the producer start its
+//! next transaction, at the same PID and epoch, while the marker was still
+//! in an inbox, and a COMMIT that landed after the next transaction had
+//! written to the partition closed that transaction's records too.
 //!
 //! Until the debt is paid a `read_committed` consumer cannot advance
 //! past the transaction's first offset on any of those partitions, so
 //! "eventually" is load-bearing: an unpaid marker pins the LSO for
 //! every record written after it, not just the transaction's own.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use kaas_coordinator::{MarkerEntry, TxnStateStore, TxnTopic};
+use kaas_coordinator::{
+    grouped, instance_stem, partition_set, MarkerEntry, TxnStateStore, TxnTopic,
+};
 
+use crate::assignment::BrokerHealth;
 use crate::broker::Broker;
 use crate::control_batch::build_control_batch;
 use crate::marker_watcher::{ApplyOutcome, MarkerApplier};
@@ -43,12 +55,256 @@ pub type OwnsTxn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub const ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15;
 const ACKS_ALL: i16 = -1;
 
+/// How long a queued marker may go unacknowledged before the coordinator
+/// queues it again, for whichever broker leads its partition by then (gh
+/// #348). It covers a leader that died with the entry in its inbox, and an
+/// entry that was lost. A second copy is harmless: the transaction stays
+/// prepared until every copy is gone.
+const RESEND_AFTER_MS: i64 = 10_000;
+
+/// How old an ack must be before the sweep asks whether its transaction is
+/// still waiting for it. The coordinator deletes the acks it reads, so an
+/// older one is left over from a crash, or from a rolling upgrade.
+const STALE_ACK_AGE: Duration = Duration::from_secs(60);
+
+/// Where a prepared transaction's markers stand after [`drive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Driven {
+    /// Nothing is prepared any more: the transaction completed, now or
+    /// before.
+    Complete,
+    /// Every marker is placed or queued, but a partition's leader hasn't
+    /// acknowledged its marker yet, or a copy of a queue entry is still in a
+    /// live broker's inbox. The transaction stays prepared.
+    Waiting,
+    /// The offsets couldn't be settled, or a marker couldn't be placed or
+    /// queued: a retriable wire code. The transaction stays prepared.
+    Failed(i16),
+}
+
+/// Take the prepared transaction `txn_id` as far towards completion as it
+/// can go now, one caller at a time (gh #348).
+///
+/// The first time, settle its offsets (gh #318), append the markers of the
+/// partitions this broker leads, and queue the rest for their leaders. After
+/// that, read the peers' acks, recording what they cover, queue again what
+/// has gone unacknowledged for [`RESEND_AFTER_MS`], and complete once
+/// everything is acknowledged and no live broker's inbox still holds a copy
+/// of the entry. The copy check is what keeps a second copy, from a resend or
+/// from a crash between a peer's ack and its delete, from landing after the
+/// producer's next transaction has started.
+///
+/// One turn at a time per transaction ([`Broker::marker_turn`]): a resend
+/// racing a completion would leave a copy behind it.
+pub async fn drive(broker: &Arc<Broker>, store: &Arc<TxnStateStore>, txn_id: &str) -> Driven {
+    let _turn = broker.marker_turn(txn_id).lock().await;
+    let id = txn_id.to_owned();
+    let p = match broker.txn_store_io(store, move |s| s.prepared(&id)).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Driven::Complete,
+        Err(err) => {
+            tracing::warn!(txn_id, %err, "txn markers: can't read the transaction; will retry");
+            return Driven::Failed(ERR_COORDINATOR_NOT_AVAILABLE);
+        }
+    };
+    let now = now_ms();
+    let mut awaiting = p.partitions.clone();
+    let mut sent_ms = p.markers_sent_ms;
+    if sent_ms == 0 {
+        // Offsets before markers (gh #318): a failed offset write then costs
+        // nothing, where placing markers first re-appended a control batch to
+        // every partition on every retry.
+        let (id, pid, epoch, commit) = (p.txn_id.clone(), p.pid, p.epoch, p.commit);
+        let settled = broker
+            .txn_store_io(store, move |s| s.settle_offsets(&id, pid, epoch, commit))
+            .await;
+        if let Err(err) = settled {
+            tracing::warn!(
+                txn_id,
+                %err,
+                "txn markers: offsets not settled; the transaction stays prepared for a retry",
+            );
+            return Driven::Failed(ERR_COORDINATOR_NOT_AVAILABLE);
+        }
+        match dispatch_markers(
+            broker,
+            &p.txn_id,
+            p.pid,
+            p.epoch,
+            p.commit,
+            p.txn_seq,
+            &p.partitions,
+        )
+        .await
+        {
+            Ok(queued) => {
+                awaiting = queued;
+                sent_ms = now;
+            }
+            Err(code) => {
+                tracing::warn!(
+                    txn_id,
+                    producer_id = p.pid,
+                    error_code = code,
+                    "txn markers: dispatch incomplete; the transaction stays prepared for a \
+                     retry rather than completing (gh #225)",
+                );
+                return Driven::Failed(code);
+            }
+        }
+    } else if !awaiting.is_empty() && now.saturating_sub(sent_ms) >= RESEND_AFTER_MS {
+        match dispatch_markers(
+            broker, &p.txn_id, p.pid, p.epoch, p.commit, p.txn_seq, &awaiting,
+        )
+        .await
+        {
+            Ok(queued) => {
+                tracing::info!(
+                    txn_id,
+                    producer_id = p.pid,
+                    partitions = ?awaiting,
+                    "txn markers: queued unacknowledged markers again for their partitions' \
+                     leaders",
+                );
+                awaiting = queued;
+                sent_ms = now;
+            }
+            Err(code) => tracing::warn!(
+                txn_id,
+                error_code = code,
+                "txn markers: queueing unacknowledged markers again failed; will retry",
+            ),
+        }
+    }
+    // Whether any marker was ever queued for an ack: only then can a copy of
+    // the entry be about.
+    let waited = p.markers_sent_ms > 0 || !awaiting.is_empty();
+    let stem = instance_stem(p.pid, p.epoch, p.txn_seq);
+    let queue = broker.marker_queue();
+
+    let mut consumed = Vec::new();
+    if let (false, Some(q)) = (awaiting.is_empty(), queue.clone()) {
+        let s = stem.clone();
+        match broker.coordinator_io(move || q.acks_for(&s)).await {
+            Some(Ok(acks)) => {
+                let mut left = partition_set(&awaiting);
+                for (name, ack) in acks {
+                    if ack.transactional_id == p.txn_id
+                        && ack.producer_id == p.pid
+                        && ack.producer_epoch == p.epoch
+                        && ack.txn_seq == p.txn_seq
+                        && ack.commit == p.commit
+                    {
+                        for x in partition_set(&ack.partitions) {
+                            left.remove(&x);
+                        }
+                        consumed.push(name);
+                    }
+                }
+                awaiting = grouped(&left);
+            }
+            Some(Err(err)) => {
+                tracing::warn!(txn_id, %err, "txn markers: can't read acks; will retry");
+            }
+            None => tracing::warn!(txn_id, "txn markers: reading acks panicked; will retry"),
+        }
+    }
+
+    let progressed =
+        partition_set(&awaiting) != partition_set(&p.partitions) || sent_ms != p.markers_sent_ms;
+    if waited && progressed {
+        let (rec, left) = (p.clone(), awaiting.clone());
+        let recorded = broker
+            .txn_store_io(store, move |s| s.await_markers(&rec, &left, sent_ms))
+            .await;
+        if let Err(err) = recorded {
+            tracing::warn!(txn_id, %err, "txn markers: can't record acknowledged markers; will retry");
+            return Driven::Failed(ERR_COORDINATOR_NOT_AVAILABLE);
+        }
+    }
+    // Only once they're recorded: until then they're all that says those
+    // markers are on their partitions.
+    if let (false, Some(q)) = (consumed.is_empty(), queue.clone()) {
+        let _ = broker
+            .coordinator_io(move || {
+                for name in consumed {
+                    if let Err(err) = q.remove_ack(&name) {
+                        tracing::warn!(file = name, %err, "txn markers: can't delete a read ack");
+                    }
+                }
+            })
+            .await;
+    }
+    if !awaiting.is_empty() {
+        return Driven::Waiting;
+    }
+    if let (true, Some(q)) = (waited, queue) {
+        let live = live_brokers(broker);
+        let s = stem.clone();
+        let copies = broker
+            .coordinator_io(move || {
+                q.has_copies(&s, |b| live.as_ref().is_none_or(|l| l.contains(b)))
+            })
+            .await;
+        match copies {
+            Some(Ok(false)) => {}
+            Some(Ok(true)) => return Driven::Waiting,
+            Some(Err(err)) => {
+                tracing::warn!(txn_id, %err, "txn markers: can't look for leftover queue entries; will retry");
+                return Driven::Waiting;
+            }
+            None => return Driven::Waiting,
+        }
+    }
+    let (id, pid, epoch, seq, commit) = (p.txn_id.clone(), p.pid, p.epoch, p.txn_seq, p.commit);
+    match broker
+        .txn_store_io(store, move |s| s.complete_txn(&id, pid, epoch, seq, commit))
+        .await
+    {
+        Ok(()) => Driven::Complete,
+        Err(err) => {
+            tracing::warn!(
+                txn_id,
+                %err,
+                "txn markers: markers placed but completing the transaction failed; will retry",
+            );
+            Driven::Failed(ERR_COORDINATOR_NOT_AVAILABLE)
+        }
+    }
+}
+
+/// The brokers whose inboxes still get read: every one the assignment
+/// doesn't call dead. `None`, meaning all of them, before an assignment is
+/// loaded or without a coordinator. A dead broker's inbox doesn't hold up a
+/// transaction, because the resend has queued its markers for the new
+/// leaders, and a copy it reads when it's back is stale and dropped.
+fn live_brokers(broker: &Broker) -> Option<HashSet<String>> {
+    let a = broker.coordinator()?.snapshot()?;
+    Some(
+        a.brokers
+            .iter()
+            .filter(|b| b.health != BrokerHealth::Dead)
+            .map(|b| b.id.clone())
+            .collect(),
+    )
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// Place a COMMIT / ABORT marker for every partition in `partitions`.
 ///
-/// `Ok(())` means every marker is durable — locally appended with
-/// `acks = -1`, or written to the peer's marker-queue inbox on the
-/// shared PVC, from where that peer's `MarkerWatcher` retries until it
-/// applies. Only then may the caller complete the transaction.
+/// `Ok(awaiting)` means every marker is durable here, appended with
+/// `acks = -1`, or queued in its leader's inbox on the shared PVC.
+/// `awaiting` are the queued partitions whose leaders acknowledge what they
+/// append (gh #348): [`drive`] waits for those. The rest count as placed
+/// once queued, as every queued marker did before: a broker still on the
+/// previous release, or any marker of a transaction an older coordinator
+/// prepared (`txn_seq` 0).
 ///
 /// `Err(code)` is a retriable wire code; the caller must leave the
 /// transaction prepared so the dispatch set survives for another
@@ -59,10 +315,11 @@ pub async fn dispatch_markers(
     producer_id: i64,
     producer_epoch: i16,
     commit: bool,
+    txn_seq: u64,
     partitions: &[TxnTopic],
-) -> Result<(), i16> {
+) -> Result<Vec<TxnTopic>, i16> {
     if partitions.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Group partitions by which broker leads them. Same-broker
@@ -100,20 +357,26 @@ pub async fn dispatch_markers(
         .await?;
     }
 
-    // Cross-broker dispatch via the shared-PVC queue. Receiver's
-    // MarkerWatcher picks it up within ~2 s and applies it on the
-    // peer leader (gh #175).
-    if !queued.is_empty() {
-        // A durable file write per peer (gh #328).
-        let (b, id) = (broker.clone(), txn_id.to_owned());
-        broker
-            .coordinator_io(move || {
-                enqueue_cross_broker_markers(&b, &id, producer_id, producer_epoch, commit, &queued)
-            })
-            .await
-            .unwrap_or(Err(ERR_COORDINATOR_NOT_AVAILABLE))?;
+    // Cross-broker dispatch via the shared-PVC queue (gh #175).
+    if queued.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    // A durable file write per peer (gh #328).
+    let (b, id) = (broker.clone(), txn_id.to_owned());
+    broker
+        .coordinator_io(move || {
+            enqueue_cross_broker_markers(
+                &b,
+                &id,
+                producer_id,
+                producer_epoch,
+                commit,
+                txn_seq,
+                &queued,
+            )
+        })
+        .await
+        .unwrap_or(Err(ERR_COORDINATOR_NOT_AVAILABLE))
 }
 
 /// Where a partition's marker goes.
@@ -168,6 +431,13 @@ fn route(broker: &Broker, topic: &str, partition: i32) -> Route {
 /// #316). Dropping either lost an acknowledged commit, or let a
 /// `read_committed` consumer read an aborted record, since `EndTxn` had
 /// already answered and nothing would send the marker again.
+///
+/// First it reads the transaction's slot: an entry whose transaction is no
+/// longer prepared is stale and is dropped unapplied (gh #348). The
+/// transaction completed without it, so its producer may have started the
+/// next one, whose records the marker would close. That's a copy found late,
+/// such as in the inbox of a broker that was down while the coordinator
+/// queued the marker again for the partition's new leader.
 #[derive(Debug)]
 pub struct BrokerMarkerApplier {
     broker: Arc<Broker>,
@@ -182,6 +452,43 @@ impl BrokerMarkerApplier {
 #[async_trait]
 impl MarkerApplier for BrokerMarkerApplier {
     async fn apply(&self, entry: &MarkerEntry) -> ApplyOutcome {
+        if let (true, Some(store)) = (entry.txn_seq > 0, self.broker.txn_state()) {
+            let e = entry.clone();
+            let prepared = self
+                .broker
+                .coordinator_io(move || {
+                    store.is_prepared(
+                        &e.transactional_id,
+                        e.producer_id,
+                        e.producer_epoch,
+                        e.txn_seq,
+                        e.commit,
+                    )
+                })
+                .await;
+            match prepared {
+                Some(Ok(true)) => {}
+                Some(Ok(false)) => {
+                    tracing::info!(
+                        txn_id = %entry.transactional_id,
+                        pid = entry.producer_id,
+                        "MarkerWatcher: dropping a queued marker whose transaction has \
+                         completed"
+                    );
+                    return ApplyOutcome::stale();
+                }
+                Some(Err(err)) => {
+                    tracing::warn!(
+                        txn_id = %entry.transactional_id,
+                        %err,
+                        "MarkerWatcher: can't read the transaction's state; keeping its \
+                         markers for the next tick"
+                    );
+                    return ApplyOutcome::retry(entry);
+                }
+                None => return ApplyOutcome::retry(entry),
+            }
+        }
         let batch = Bytes::from(build_control_batch(
             entry.producer_id,
             entry.producer_epoch,
@@ -238,6 +545,7 @@ impl MarkerApplier for BrokerMarkerApplier {
         ApplyOutcome {
             forward: forward.into_iter().map(|(id, m)| (id, topics(m))).collect(),
             keep: topics(keep),
+            stale: false,
         }
     }
 }
@@ -301,36 +609,50 @@ async fn write_local_markers(
     Ok(())
 }
 
-/// Hand peer-led partitions to the shared-PVC marker queue.
+/// Hand peer-led partitions to the shared-PVC marker queue, and say which of
+/// them their leaders will acknowledge (gh #348).
 ///
-/// A successful `enqueue` is the durability boundary for a peer
-/// partition: the entry is on the shared volume, and the peer's
-/// `MarkerWatcher` retries application until it succeeds
-/// (`ApplyOutcome::Retry` keeps the file). So enqueue success is
-/// enough to complete the transaction; only enqueue *failure* is fatal
-/// to this attempt.
+/// A successful `enqueue` makes the marker durable: the entry is on the
+/// shared volume, and the peer's `MarkerWatcher` retries it until it
+/// applies. Only enqueue *failure* is fatal to this attempt.
 fn enqueue_cross_broker_markers(
     broker: &Arc<Broker>,
     txn_id: &str,
     producer_id: i64,
     producer_epoch: i16,
     commit: bool,
+    txn_seq: u64,
     queued: &HashMap<String, Vec<(String, i32)>>,
-) -> Result<(), i16> {
-    let queue = match broker.marker_queue() {
-        Some(q) => q,
-        None => {
-            // Before gh #225 this returned silently and EndTxn still
-            // answered success, so peer partitions kept their LSO
-            // pinned with nothing left to notice it.
-            tracing::warn!(
-                txn_id,
-                "cross-broker markers needed but no MarkerQueue is wired; \
-                 refusing to complete the transaction",
-            );
-            return Err(ERR_COORDINATOR_NOT_AVAILABLE);
-        }
+) -> Result<Vec<TxnTopic>, i16> {
+    let Some(queue) = broker.marker_queue() else {
+        // Before gh #225 this returned silently and EndTxn still
+        // answered success, so peer partitions kept their LSO
+        // pinned with nothing left to notice it.
+        tracing::warn!(
+            txn_id,
+            "cross-broker markers needed but no MarkerQueue is wired; \
+             refusing to complete the transaction",
+        );
+        return Err(ERR_COORDINATOR_NOT_AVAILABLE);
     };
+    // Asked before anything is queued: without an answer, the transaction
+    // could complete before a peer that does ack has appended its marker.
+    let ackers = if txn_seq == 0 {
+        HashSet::new()
+    } else {
+        broker
+            .acking_peers(&queue, queued.keys().cloned())
+            .map_err(|err| {
+                tracing::warn!(
+                    txn_id,
+                    %err,
+                    "can't tell which brokers acknowledge markers; the transaction stays \
+                     prepared for a retry",
+                );
+                ERR_COORDINATOR_NOT_AVAILABLE
+            })?
+    };
+    let mut awaiting = std::collections::BTreeSet::new();
     for (target_broker, parts) in queued {
         // Pack into TxnTopic so the schema matches what
         // MarkerWatcher applies on the other side.
@@ -349,6 +671,7 @@ fn enqueue_cross_broker_markers(
             commit,
             coordinator_epoch: 0,
             partitions,
+            txn_seq,
         };
         if let Err(err) = queue.enqueue(target_broker, &entry) {
             tracing::warn!(
@@ -360,17 +683,19 @@ fn enqueue_cross_broker_markers(
             );
             return Err(ERR_COORDINATOR_NOT_AVAILABLE);
         }
+        if ackers.contains(target_broker) {
+            awaiting.extend(parts.iter().cloned());
+        }
     }
-    Ok(())
+    Ok(grouped(&awaiting))
 }
 
-/// Drive every transaction stuck in `Prepare*` to completion.
+/// Drive every transaction stuck in `Prepare*` towards completion.
 ///
-/// Returns the number of transactions completed on this pass. A
-/// transaction whose dispatch still fails is left prepared and retried
-/// on the next pass — deliberately unbounded, because the alternative
-/// (giving up) is a permanently pinned LSO on every partition it
-/// touched.
+/// Returns the number of transactions completed on this pass. One that
+/// isn't done is left prepared and driven again on the next pass —
+/// deliberately unbounded, because the alternative (giving up) is a
+/// permanently pinned LSO on every partition it touched.
 ///
 /// `owns_txn` must be `Some` in multi-broker deployments: a slot file
 /// has exactly one legal writer (NFS substrate rule 3).
@@ -387,62 +712,56 @@ pub async fn reconcile_pending_markers(
         })
         .await
         .unwrap_or_default();
-    if pending.is_empty() {
-        return 0;
-    }
     let mut completed = 0;
     for p in pending {
-        // Offsets before markers, or every pass over a failing write would
-        // re-append a control batch to each partition (gh #318).
-        let (id, pid, epoch, commit) = (p.txn_id.clone(), p.pid, p.epoch, p.commit);
-        let settled = broker
-            .txn_store_io(store, move |s| s.settle_offsets(&id, pid, epoch, commit))
-            .await;
-        if let Err(err) = settled {
-            tracing::warn!(
-                txn_id = %p.txn_id,
-                %err,
-                "txn marker reconcile: offsets not settled; leaving prepared for the next pass",
-            );
-            continue;
-        }
-        if let Err(code) =
-            dispatch_markers(broker, &p.txn_id, p.pid, p.epoch, p.commit, &p.partitions).await
-        {
-            tracing::warn!(
+        if drive(broker, store, &p.txn_id).await == Driven::Complete {
+            completed += 1;
+            tracing::info!(
                 txn_id = %p.txn_id,
                 producer_id = p.pid,
-                error_code = code,
-                "txn marker reconcile: dispatch still failing; \
-                 leaving prepared for the next pass (gh #225)",
+                commit = p.commit,
+                "txn marker reconcile: transaction completed",
             );
-            continue;
-        }
-        let id = p.txn_id.clone();
-        let finished = broker
-            .txn_store_io(store, move |s| s.complete_end_txn(&id, pid, epoch, commit))
-            .await;
-        match finished {
-            Ok(()) => {
-                completed += 1;
-                tracing::info!(
-                    txn_id = %p.txn_id,
-                    producer_id = p.pid,
-                    commit = p.commit,
-                    "txn marker reconcile: transaction completed",
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    txn_id = %p.txn_id,
-                    %err,
-                    "txn marker reconcile: markers placed but completing the \
-                     transaction failed; will retry",
-                );
-            }
         }
     }
     completed
+}
+
+/// Delete the acks older than [`STALE_ACK_AGE`] whose transaction isn't
+/// waiting for them any more. The coordinator deletes what it reads, so
+/// these are left over from a crash between its record and its delete, or
+/// were written for a transaction an older coordinator completed without
+/// waiting.
+async fn drop_stale_acks(broker: &Arc<Broker>, store: &Arc<TxnStateStore>) {
+    let Some(queue) = broker.marker_queue() else {
+        return;
+    };
+    let store = store.clone();
+    let _ = broker
+        .coordinator_io(move || {
+            let acks = match queue.acks_older_than(STALE_ACK_AGE) {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::warn!(%err, "txn markers: can't list old acks");
+                    return;
+                }
+            };
+            for (name, ack) in acks {
+                let waiting = store.is_prepared(
+                    &ack.transactional_id,
+                    ack.producer_id,
+                    ack.producer_epoch,
+                    ack.txn_seq,
+                    ack.commit,
+                );
+                if matches!(waiting, Ok(false)) {
+                    if let Err(err) = queue.remove_ack(&name) {
+                        tracing::warn!(file = name, %err, "txn markers: can't delete a stale ack");
+                    }
+                }
+            }
+        })
+        .await;
 }
 
 /// One tick of the timeout reaper and the marker reconcile. Returns how many
@@ -455,7 +774,8 @@ pub async fn reconcile_pending_markers(
 /// no Coordinator is installed (dev / single-broker), so nothing stops being
 /// swept, and in cluster mode `false` for everything until the first
 /// `assignment.json` load, which delays a sweep by one 1 s poll rather than
-/// skipping it.
+/// skipping it. Stale acks are anyone's to delete: one only goes once its
+/// transaction no longer waits for it.
 pub async fn sweep_transactions(
     broker: &Arc<Broker>,
     store: &Arc<TxnStateStore>,
@@ -470,6 +790,7 @@ pub async fn sweep_transactions(
         .await
         .unwrap_or_default();
     let completed = reconcile_pending_markers(broker, store, Some(owns)).await;
+    drop_stale_acks(broker, store).await;
     (aborted, completed)
 }
 
@@ -691,7 +1012,7 @@ mod tests {
                 topic: topic.to_owned(),
                 partitions: vec![partition],
             }];
-            async move { dispatch_markers(&b, "tx", 7, 0, true, &parts).await }
+            async move { dispatch_markers(&b, "tx", 7, 0, true, 0, &parts).await }
         };
 
         // Before the watch has listed, absence means nothing: retry.
@@ -704,7 +1025,7 @@ mod tests {
             ("real", 99),
             ("real", -7),
         ] {
-            assert_eq!(dispatch(topic, partition).await, Ok(()), "{topic}");
+            assert_eq!(dispatch(topic, partition).await, Ok(Vec::new()), "{topic}");
         }
         // It exists, and the assignment hasn't caught up: retry.
         assert!(dispatch("real", 0).await.is_err());
@@ -786,6 +1107,7 @@ mod tests {
                         partitions: vec![0],
                     },
                 ],
+                txn_seq: 0,
             };
             let out = BrokerMarkerApplier::new(b.clone()).apply(&entry).await;
             assert_eq!(out.forward, [(PEER.to_owned(), vec![t(vec![1])])]);
@@ -816,8 +1138,8 @@ mod tests {
             assert_eq!(
                 out,
                 ApplyOutcome {
-                    forward: Vec::new(),
                     keep: vec![t(vec![1])],
+                    ..ApplyOutcome::default()
                 }
             );
         }
@@ -848,8 +1170,8 @@ mod tests {
 
             // EndTxn on kaas-0, which still sees kaas-1 leading.
             assert_eq!(
-                dispatch_markers(&a, "tx", 7, 0, commit, &[t(vec![0])]).await,
-                Ok(())
+                dispatch_markers(&a, "tx", 7, 0, commit, 0, &[t(vec![0])]).await,
+                Ok(Vec::new())
             );
             assert_eq!(a.marker_queue().unwrap().list("kaas-1").unwrap().len(), 1);
 
@@ -901,6 +1223,7 @@ mod tests {
                 commit: true,
                 coordinator_epoch: 0,
                 partitions: vec![t(vec![0])],
+                txn_seq: 0,
             },
         )
         .unwrap();
@@ -920,5 +1243,321 @@ mod tests {
         w.tick().await;
         assert!(q.list("kaas-1").unwrap().is_empty());
         assert_eq!(b.engine.last_stable_offset("t", 0).unwrap(), 2);
+    }
+
+    /// Brokers `kaas-0..n` on `cluster`, each with the assignment loaded and
+    /// its own handle on the shared txn store, as in production.
+    fn cluster_of(
+        n: i32,
+        cluster: &std::path::Path,
+        leaders: &[(&str, i32, &str)],
+    ) -> Vec<Arc<Broker>> {
+        use crate::handlers::test_cluster;
+        let ids: Vec<String> = (0..n).map(|i| format!("kaas-{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        test_cluster::write(cluster, 1, &ids, leaders);
+        (0..n)
+            .map(|i| {
+                let b = peer(i, cluster);
+                let c = test_cluster::coordinator(&b.self_id, cluster);
+                assert!(c.apply_if_new());
+                b.install_coordinator(c);
+                b.install_txn_state(Arc::new(
+                    TxnStateStore::open(&cluster.join("txn"), 0).unwrap(),
+                ));
+                b
+            })
+            .collect()
+    }
+
+    /// A transactional id `b` coordinates, as its preferred broker.
+    fn owned_txn_id(b: &Broker) -> String {
+        (0..)
+            .map(|i| format!("tx-{i}"))
+            .find(|id| b.owns_txn(id))
+            .unwrap()
+    }
+
+    fn ack_files(cluster: &std::path::Path) -> usize {
+        std::fs::read_dir(cluster.join("marker_queue/acks"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
+    /// gh #348, the issue's sequence. Transaction 1 commits a record on a
+    /// partition another broker leads. Its COMMIT is only queued when EndTxn
+    /// answers, so the transaction stays prepared and the producer's next
+    /// transaction is refused with CONCURRENT_TRANSACTIONS. Completing at the
+    /// enqueue let transaction 2 write there first, and the late COMMIT closed
+    /// transaction 2's record too. Once the peer has appended and acknowledged
+    /// the marker, the producer's retry completes transaction 1 and starts 2.
+    #[tokio::test]
+    async fn the_next_transaction_waits_until_the_peer_has_its_marker() {
+        use crate::handlers::add_partitions_to_txn::tests::call;
+        use crate::handlers::AddPartitionsToTxnHandler;
+        use kaas_codec::api::add_partitions_to_txn::{Request, Topic};
+
+        let cluster = tempfile::tempdir().unwrap();
+        let brokers = cluster_of(2, cluster.path(), &[("t", 0, "kaas-1"), ("t", 1, "kaas-0")]);
+        let (a, b) = (&brokers[0], &brokers[1]);
+        let wb = watcher(b);
+        wb.tick().await; // kaas-1 says it acknowledges markers
+        let id = owned_txn_id(a);
+        let store = a.txn_state().unwrap();
+        let (pid, epoch) = store.get_or_allocate(&id, || 7).unwrap();
+        b.engine.create_partition("t", 0).await.unwrap();
+
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 1)
+            .unwrap();
+        b.engine
+            .append("t", 0, 1, -1, txn_batch(pid))
+            .await
+            .unwrap();
+        store.prepare_end_txn(&id, pid, epoch, true).unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+        assert_eq!(store.snapshot()[&id].state, TxnState::PrepareCommit);
+
+        let h = AddPartitionsToTxnHandler::new(a.clone());
+        let next = Request {
+            transactional_id: id.clone(),
+            producer_id: pid,
+            producer_epoch: epoch,
+            topics: vec![Topic {
+                name: "t".to_owned(),
+                partitions: vec![0],
+            }],
+        };
+        let code = |r: kaas_codec::api::add_partitions_to_txn::Response| {
+            r.results[0].partition_results[0].error_code
+        };
+        assert_eq!(code(call(&h, &next).await), 51, "the marker is only queued");
+        assert_eq!(b.engine.last_stable_offset("t", 0).unwrap(), 0);
+
+        wb.tick().await;
+        assert_eq!(
+            b.engine.last_stable_offset("t", 0).unwrap(),
+            2,
+            "marker appended"
+        );
+        assert_eq!(ack_files(cluster.path()), 1);
+
+        assert_eq!(code(call(&h, &next).await), 0);
+        let entry = &store.snapshot()[&id];
+        assert_eq!((entry.state, entry.txn_seq), (TxnState::Ongoing, 2));
+        assert_eq!(
+            ack_files(cluster.path()),
+            0,
+            "the coordinator deletes what it read"
+        );
+
+        // Transaction 2 writes there and aborts: only its own record is aborted.
+        b.engine
+            .append("t", 0, 1, -1, txn_batch(pid))
+            .await
+            .unwrap();
+        store.prepare_end_txn(&id, pid, epoch, false).unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+        wb.tick().await;
+        assert_eq!(drive(a, &store, &id).await, Driven::Complete);
+        assert_eq!(store.snapshot()[&id].state, TxnState::CompleteAbort);
+        let aborted = b.engine.aborted_transactions_in_range("t", 0, 0, 4);
+        assert_eq!(aborted.len(), 1);
+        assert_eq!(
+            aborted[0].first_offset, 2,
+            "transaction 1's record stays committed"
+        );
+    }
+
+    /// gh #348: a copy of a marker found after its transaction completed is
+    /// dropped, not appended. The producer's next transaction already has a
+    /// record there, which the marker would close.
+    #[tokio::test]
+    async fn a_marker_found_after_its_transaction_completed_is_dropped() {
+        let cluster = tempfile::tempdir().unwrap();
+        let brokers = cluster_of(2, cluster.path(), &[("t", 0, "kaas-1")]);
+        let (a, b) = (&brokers[0], &brokers[1]);
+        let id = owned_txn_id(a);
+        let store = a.txn_state().unwrap();
+        let (pid, epoch) = store.get_or_allocate(&id, || 7).unwrap();
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 1)
+            .unwrap();
+        store.end_txn(&id, pid, epoch, true).unwrap();
+        // Transaction 2 is open with a record on the partition.
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 2)
+            .unwrap();
+        b.engine.create_partition("t", 0).await.unwrap();
+        b.engine
+            .append("t", 0, 1, -1, txn_batch(pid))
+            .await
+            .unwrap();
+
+        let late = MarkerEntry {
+            transactional_id: id.clone(),
+            producer_id: pid,
+            producer_epoch: epoch,
+            commit: true,
+            coordinator_epoch: 0,
+            partitions: vec![t(vec![0])],
+            txn_seq: 1,
+        };
+        let q = b.marker_queue().unwrap();
+        q.enqueue("kaas-1", &late).unwrap();
+        watcher(b).tick().await;
+
+        assert_eq!(
+            b.engine.high_watermark("t", 0).unwrap(),
+            1,
+            "no marker appended"
+        );
+        assert_eq!(
+            b.engine.last_stable_offset("t", 0).unwrap(),
+            0,
+            "transaction 2 stays open"
+        );
+        assert!(
+            q.list("kaas-1").unwrap().is_empty(),
+            "the stale entry is gone"
+        );
+        assert_eq!(ack_files(cluster.path()), 0);
+    }
+
+    /// gh #348, rolling upgrade: a peer still on the previous release never
+    /// writes acks, so the coordinator mustn't wait for one. Its markers count
+    /// as placed once queued, as before.
+    #[tokio::test]
+    async fn a_peer_that_does_not_ack_is_not_waited_for() {
+        let cluster = tempfile::tempdir().unwrap();
+        let brokers = cluster_of(2, cluster.path(), &[("t", 0, "kaas-1")]);
+        let a = &brokers[0];
+        let id = owned_txn_id(a);
+        let store = a.txn_state().unwrap();
+        let (pid, epoch) = store.get_or_allocate(&id, || 7).unwrap();
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 1)
+            .unwrap();
+        store.prepare_end_txn(&id, pid, epoch, true).unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Complete);
+        assert_eq!(a.marker_queue().unwrap().list("kaas-1").unwrap().len(), 1);
+    }
+
+    /// gh #348: acks alone aren't enough while a copy of the entry is still in
+    /// a live broker's inbox, because that copy could land after the next
+    /// transaction has started. A dead broker's inbox doesn't count.
+    #[tokio::test]
+    async fn the_transaction_waits_for_every_live_copy_to_go() {
+        use crate::assignment::BrokerHealth;
+        use crate::handlers::test_cluster;
+        let cluster = tempfile::tempdir().unwrap();
+        let brokers = cluster_of(2, cluster.path(), &[("t", 0, "kaas-1")]);
+        let (a, b) = (&brokers[0], &brokers[1]);
+        let wb = watcher(b);
+        wb.tick().await;
+        let id = owned_txn_id(a);
+        let store = a.txn_state().unwrap();
+        let (pid, epoch) = store.get_or_allocate(&id, || 7).unwrap();
+        b.engine.create_partition("t", 0).await.unwrap();
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 1)
+            .unwrap();
+        store.prepare_end_txn(&id, pid, epoch, true).unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+        wb.tick().await;
+
+        // A second copy, as a crash between an ack and its delete leaves.
+        let q = a.marker_queue().unwrap();
+        let copy = MarkerEntry {
+            transactional_id: id.clone(),
+            producer_id: pid,
+            producer_epoch: epoch,
+            commit: true,
+            coordinator_epoch: 0,
+            partitions: vec![t(vec![0])],
+            txn_seq: 1,
+        };
+        q.write_entry(
+            "kaas-1",
+            &kaas_coordinator::claimed_name(&format!("{}.json", copy.stem()), 9),
+            &copy,
+        )
+        .unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+        assert_eq!(store.snapshot()[&id].state, TxnState::PrepareCommit);
+
+        test_cluster::write_health(
+            cluster.path(),
+            2,
+            &[
+                ("kaas-0", BrokerHealth::Alive),
+                ("kaas-1", BrokerHealth::Dead),
+            ],
+            &[("t", 0, "kaas-1")],
+        );
+        assert!(a.coordinator().unwrap().apply_if_new());
+        assert!(a.owns_txn(&id));
+        assert_eq!(drive(a, &store, &id).await, Driven::Complete);
+
+        // The dead broker comes back: its copy is stale and goes unapplied.
+        let hwm = b.engine.high_watermark("t", 0).unwrap();
+        wb.tick().await;
+        assert_eq!(b.engine.high_watermark("t", 0).unwrap(), hwm);
+        assert!(q.list("kaas-1").unwrap().is_empty());
+    }
+
+    /// gh #348: a marker that goes unacknowledged, because its partition's
+    /// leader died with the entry in its inbox, is queued again for the new
+    /// leader once [`RESEND_AFTER_MS`] has passed.
+    #[tokio::test]
+    async fn an_unacknowledged_marker_is_queued_again_for_the_new_leader() {
+        use crate::assignment::BrokerHealth;
+        use crate::handlers::test_cluster;
+        let cluster = tempfile::tempdir().unwrap();
+        let brokers = cluster_of(3, cluster.path(), &[("t", 0, "kaas-1")]);
+        let (a, b, c) = (&brokers[0], &brokers[1], &brokers[2]);
+        let (wb, wc) = (watcher(b), watcher(c));
+        wb.tick().await;
+        wc.tick().await;
+        let id = owned_txn_id(a);
+        let store = a.txn_state().unwrap();
+        let (pid, epoch) = store.get_or_allocate(&id, || 7).unwrap();
+        store
+            .add_partitions(&id, pid, epoch, &[t(vec![0])], 1)
+            .unwrap();
+        c.engine.create_partition("t", 0).await.unwrap();
+        c.engine
+            .append("t", 0, 1, -1, txn_batch(pid))
+            .await
+            .unwrap();
+        store.prepare_end_txn(&id, pid, epoch, true).unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+
+        // kaas-1 dies before reading it; kaas-2 takes the partition over.
+        test_cluster::write_health(
+            cluster.path(),
+            2,
+            &[
+                ("kaas-0", BrokerHealth::Alive),
+                ("kaas-1", BrokerHealth::Dead),
+                ("kaas-2", BrokerHealth::Alive),
+            ],
+            &[("t", 0, "kaas-2")],
+        );
+        for x in [a, c] {
+            assert!(x.coordinator().unwrap().apply_if_new());
+        }
+        assert!(a.owns_txn(&id));
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting, "not due yet");
+        assert!(a.marker_queue().unwrap().list("kaas-2").unwrap().is_empty());
+
+        let p = store.prepared(&id).unwrap().unwrap();
+        store
+            .await_markers(&p, &p.partitions, p.markers_sent_ms - RESEND_AFTER_MS)
+            .unwrap();
+        assert_eq!(drive(a, &store, &id).await, Driven::Waiting);
+        wc.tick().await;
+        assert_eq!(c.engine.last_stable_offset("t", 0).unwrap(), 2);
+        assert_eq!(drive(a, &store, &id).await, Driven::Complete);
     }
 }

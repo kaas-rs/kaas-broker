@@ -51,13 +51,16 @@ written on take-over, close/relinquish and every 64 MiB of log beside
 - **Markers via the shared volume, not an RPC.** `EndTxn`
   (`crates/kaas-broker/src/handlers/end_txn.rs`) writes control batches
   directly to partitions this broker leads; for peers it enqueues one
-  JSON file per `(pid, epoch, target)` under
+  JSON file per `(transaction, target)` under
   `/data/__cluster/marker_queue/to-<broker>/`
   (`crates/kaas-coordinator/src/marker_queue.rs`), which each broker's
-  `marker_watcher` polls and applies
+  `marker_watcher` polls every 50 ms and applies
   (`crates/kaas-broker/src/marker_watcher.rs`), forwarding a partition
   that has moved to its current leader (gh #316). `EndTxn` returns success
-  once the queue entry is written
+  once the queue entry is written, and the transaction completes once
+  every peer has acknowledged its markers, as Apache's waits for every
+  `WriteTxnMarkers` (gh #348). Until then the producer's next transaction
+  is refused with `CONCURRENT_TRANSACTIONS`
   ([EndTxn](../api/transactions.md#endtxn)).
 - **`read_committed` via LSO clamp.** The Fetch handler
   (`crates/kaas-broker/src/handlers/fetch.rs`) caps reads at the

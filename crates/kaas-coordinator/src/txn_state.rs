@@ -143,6 +143,19 @@ pub struct TxnEntry {
         skip_serializing_if = "is_no_producer_epoch"
     )]
     pub last_epoch: i16,
+    /// Which transaction of this id the entry is on: bumped each time one
+    /// starts (gh #348). A producer session runs every transaction at the
+    /// same PID and epoch, so this is what tells one transaction's queued
+    /// markers and their acks from the next one's. Zero for an entry an older
+    /// coordinator wrote, until its next transaction starts.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub txn_seq: u64,
+    /// When this prepared transaction's markers were last handed to the peers'
+    /// inboxes, zero before that (gh #348). Once it's set, `partitions` holds
+    /// only the partitions whose leaders haven't acknowledged their marker:
+    /// the transaction completes when that list is empty.
+    #[serde(default, skip_serializing_if = "i64_is_zero")]
+    pub markers_sent_ms: i64,
 }
 
 /// `RecordBatch.NO_PRODUCER_ID`.
@@ -158,6 +171,9 @@ fn is_epoch_exhausted(epoch: i16) -> bool {
 }
 
 fn i64_is_zero(v: &i64) -> bool {
+    *v == 0
+}
+fn u64_is_zero(v: &u64) -> bool {
     *v == 0
 }
 fn i32_is_zero(v: &i32) -> bool {
@@ -202,7 +218,13 @@ pub struct PendingMarkerDispatch {
     pub epoch: i16,
     /// `true` for COMMIT, `false` for ABORT.
     pub commit: bool,
+    /// The partitions still owed a marker: all of them until the markers are
+    /// sent, then those whose leaders haven't acknowledged theirs.
     pub partitions: Vec<TxnTopic>,
+    /// [`TxnEntry::txn_seq`].
+    pub txn_seq: u64,
+    /// [`TxnEntry::markers_sent_ms`].
+    pub markers_sent_ms: i64,
 }
 
 /// Side-effect record [`TxnStateStore::abort_overdue_owned`] returns
@@ -441,6 +463,8 @@ impl TxnStateStore {
                 groups: Vec::new(),
                 last_pid: NO_PRODUCER_ID,
                 last_epoch: NO_PRODUCER_EPOCH,
+                txn_seq: 0,
+                markers_sent_ms: 0,
             };
             let (pid, epoch) = (entry.pid, entry.epoch);
             state.insert(txn_id.to_owned(), entry);
@@ -479,6 +503,8 @@ impl TxnStateStore {
                     epoch: entry.epoch,
                     commit: false,
                     partitions: entry.partitions.clone(),
+                    txn_seq: entry.txn_seq,
+                    markers_sent_ms: 0,
                 };
                 state.insert(txn_id.to_owned(), entry);
                 self.persist_slot(slot, &state)?;
@@ -608,8 +634,7 @@ impl TxnStateStore {
         let merged = merge_partitions(&mut entry, additions);
         let was_not_ongoing = entry.state != TxnState::Ongoing;
         if was_not_ongoing {
-            entry.state = TxnState::Ongoing;
-            entry.ongoing_since_ms = now_ms;
+            begin_txn(&mut entry, now_ms);
         }
         if !merged && !was_not_ongoing {
             // Idempotent no-op — every (topic, partition) already
@@ -668,8 +693,7 @@ impl TxnStateStore {
             entry.groups.push(group_id.to_owned());
         }
         if needs_state_advance {
-            entry.state = TxnState::Ongoing;
-            entry.ongoing_since_ms = now_ms;
+            begin_txn(&mut entry, now_ms);
         }
         state.insert(txn_id.to_owned(), entry);
         self.persist_slot(slot, &state)?;
@@ -809,6 +833,32 @@ impl TxnStateStore {
     ///
     /// Idempotent on `Complete*` with a matching `commit`.
     pub fn complete_end_txn(&self, txn_id: &str, pid: i64, epoch: i16, commit: bool) -> Result<()> {
+        self.complete(txn_id, pid, epoch, None, commit)
+    }
+
+    /// [`Self::complete_end_txn`] for transaction `txn_seq` only: anything
+    /// else is [`TxnStateError::InvalidState`]. The next transaction runs at
+    /// the same PID and epoch, so without the number a late call could
+    /// complete it (gh #348).
+    pub fn complete_txn(
+        &self,
+        txn_id: &str,
+        pid: i64,
+        epoch: i16,
+        txn_seq: u64,
+        commit: bool,
+    ) -> Result<()> {
+        self.complete(txn_id, pid, epoch, Some(txn_seq), commit)
+    }
+
+    fn complete(
+        &self,
+        txn_id: &str,
+        pid: i64,
+        epoch: i16,
+        txn_seq: Option<u64>,
+        commit: bool,
+    ) -> Result<()> {
         if txn_id.is_empty() {
             return Err(TxnStateError::EmptyTxnId);
         }
@@ -825,6 +875,9 @@ impl TxnStateStore {
         }
         if entry.epoch != epoch {
             return Err(TxnStateError::EpochFenced);
+        }
+        if txn_seq.is_some_and(|n| n != entry.txn_seq) {
+            return Err(TxnStateError::InvalidState);
         }
 
         let (want_prepare, want_complete) = if commit {
@@ -846,9 +899,104 @@ impl TxnStateStore {
         entry.groups.clear();
         entry.partitions.clear();
         entry.ongoing_since_ms = 0;
+        entry.markers_sent_ms = 0;
         state.insert(txn_id.to_owned(), entry);
         self.persist_slot(slot, &state)?;
         Ok(())
+    }
+
+    /// The transaction `txn_id` has prepared and not completed, if any: what
+    /// the marker driver works from (gh #348).
+    pub fn prepared(&self, txn_id: &str) -> Result<Option<PendingMarkerDispatch>> {
+        if txn_id.is_empty() {
+            return Err(TxnStateError::EmptyTxnId);
+        }
+        let _guard = self.mu.lock();
+        let state = self.load_slot(self.slot_for(txn_id))?;
+        let Some(entry) = state.get(txn_id) else {
+            return Ok(None);
+        };
+        let commit = match entry.state {
+            TxnState::PrepareCommit => true,
+            TxnState::PrepareAbort => false,
+            _ => return Ok(None),
+        };
+        Ok(Some(PendingMarkerDispatch {
+            txn_id: txn_id.to_owned(),
+            pid: entry.pid,
+            epoch: entry.epoch,
+            commit,
+            partitions: entry.partitions.clone(),
+            txn_seq: entry.txn_seq,
+            markers_sent_ms: entry.markers_sent_ms,
+        }))
+    }
+
+    /// Record that a prepared transaction's markers are placed or queued, and
+    /// that `awaiting` are the partitions whose leaders haven't acknowledged
+    /// theirs yet (gh #348). The list replaces the entry's partitions, so it
+    /// only ever shrinks towards completion; `sent_ms` is when the queue
+    /// entries were last written.
+    ///
+    /// Only for `p`'s transaction while it's still prepared: anything else is
+    /// [`TxnStateError::InvalidState`].
+    pub fn await_markers(
+        &self,
+        p: &PendingMarkerDispatch,
+        awaiting: &[TxnTopic],
+        sent_ms: i64,
+    ) -> Result<()> {
+        let _guard = self.mu.lock();
+        let slot = self.slot_for(&p.txn_id);
+        let mut state = self.load_slot(slot)?;
+        let entry = state
+            .get_mut(&p.txn_id)
+            .ok_or(TxnStateError::UnknownProducer)?;
+        let prepared = if p.commit {
+            TxnState::PrepareCommit
+        } else {
+            TxnState::PrepareAbort
+        };
+        if entry.pid != p.pid
+            || entry.epoch != p.epoch
+            || entry.txn_seq != p.txn_seq
+            || entry.state != prepared
+        {
+            return Err(TxnStateError::InvalidState);
+        }
+        entry.partitions = awaiting.to_vec();
+        entry.markers_sent_ms = sent_ms;
+        self.persist_slot(slot, &state)?;
+        Ok(())
+    }
+
+    /// Whether transaction `txn_seq` of `txn_id` is still prepared at `pid`
+    /// and `epoch`, in the direction `commit`: a peer asks before appending
+    /// a queued marker, so one it finds after the transaction completed can't
+    /// close the next transaction's records (gh #348).
+    ///
+    /// Like [`Self::verify_partition`] it takes no lock and may read another
+    /// broker's slot.
+    pub fn is_prepared(
+        &self,
+        txn_id: &str,
+        pid: i64,
+        epoch: i16,
+        txn_seq: u64,
+        commit: bool,
+    ) -> Result<bool> {
+        if txn_id.is_empty() {
+            return Err(TxnStateError::EmptyTxnId);
+        }
+        let state = self.load_slot(self.slot_for(txn_id))?;
+        let prepared = if commit {
+            TxnState::PrepareCommit
+        } else {
+            TxnState::PrepareAbort
+        };
+        Ok(state.get(txn_id).is_some_and(|e| {
+            e.pid == pid && e.epoch == epoch && e.txn_seq == txn_seq && e.state == prepared
+        }))
     }
 
     /// Materialise or discard the offsets of a prepared transaction, ahead of
@@ -972,6 +1120,8 @@ impl TxnStateStore {
                     epoch: entry.epoch,
                     commit,
                     partitions: entry.partitions,
+                    txn_seq: entry.txn_seq,
+                    markers_sent_ms: entry.markers_sent_ms,
                 });
             }
         }
@@ -1111,6 +1261,14 @@ impl TxnStateStore {
         atomic_write_json(&self.dir, &name, state)?;
         Ok(())
     }
+}
+
+/// Start the entry's next transaction.
+fn begin_txn(entry: &mut TxnEntry, now_ms: i64) {
+    entry.state = TxnState::Ongoing;
+    entry.ongoing_since_ms = now_ms;
+    entry.txn_seq += 1;
+    entry.markers_sent_ms = 0;
 }
 
 /// Union `additions` into `entry.partitions` in place. Returns
@@ -1578,6 +1736,79 @@ mod tests {
         assert!(s.pending_marker_dispatches(None).is_empty());
     }
 
+    /// gh #348: every transaction of a session gets its own number, the
+    /// awaited list only names what's still owed, and completing is for one
+    /// transaction only, so a late call can't complete the next one.
+    #[test]
+    fn each_transaction_is_numbered_and_completes_only_itself() {
+        let (_tmp, s) = store();
+        let (pid, epoch) = s.get_or_allocate("tx-1", pid_alloc()).unwrap();
+        assert_eq!(s.snapshot()["tx-1"].txn_seq, 0);
+        assert!(s.prepared("tx-1").unwrap().is_none());
+
+        s.add_partitions("tx-1", pid, epoch, &orders(), 100)
+            .unwrap();
+        s.add_offsets_to_txn("tx-1", pid, epoch, "g", 100).unwrap();
+        assert_eq!(s.snapshot()["tx-1"].txn_seq, 1, "one bump per transaction");
+        s.prepare_end_txn("tx-1", pid, epoch, true).unwrap();
+        let p = s.prepared("tx-1").unwrap().unwrap();
+        assert_eq!((p.txn_seq, p.markers_sent_ms, p.commit), (1, 0, true));
+        assert!(s.is_prepared("tx-1", pid, epoch, 1, true).unwrap());
+        assert!(!s.is_prepared("tx-1", pid, epoch, 1, false).unwrap());
+        assert!(!s.is_prepared("tx-1", pid, epoch, 2, true).unwrap());
+
+        let one = vec![TxnTopic {
+            topic: "orders".into(),
+            partitions: vec![1],
+        }];
+        s.await_markers(&p, &one, 500).unwrap();
+        let entry = &s.snapshot()["tx-1"];
+        assert_eq!(
+            (entry.partitions.clone(), entry.markers_sent_ms),
+            (one, 500)
+        );
+        assert!(matches!(
+            s.complete_txn("tx-1", pid, epoch, 2, true),
+            Err(TxnStateError::InvalidState)
+        ));
+        s.complete_txn("tx-1", pid, epoch, 1, true).unwrap();
+        assert!(!s.is_prepared("tx-1", pid, epoch, 1, true).unwrap());
+        assert_eq!(s.snapshot()["tx-1"].markers_sent_ms, 0);
+
+        // The next transaction, at the same PID and epoch.
+        s.add_partitions("tx-1", pid, epoch, &orders(), 200)
+            .unwrap();
+        s.prepare_end_txn("tx-1", pid, epoch, false).unwrap();
+        assert_eq!(s.prepared("tx-1").unwrap().unwrap().txn_seq, 2);
+        assert!(
+            matches!(
+                s.await_markers(&p, &[], 600),
+                Err(TxnStateError::InvalidState)
+            ),
+            "a record for the previous transaction"
+        );
+        assert!(matches!(
+            s.complete_txn("tx-1", pid, epoch, 1, false),
+            Err(TxnStateError::InvalidState)
+        ));
+        assert_eq!(s.snapshot()["tx-1"].state, TxnState::PrepareAbort);
+    }
+
+    /// An entry an older coordinator wrote has no number; the next
+    /// transaction starts at 1, and the fields stay out of the file at zero.
+    #[test]
+    fn a_slot_without_numbers_reads_as_zero() {
+        let (_tmp, s) = store();
+        seed(&s, "tx-1", 42, 3, TxnState::CompleteCommit);
+        let raw = std::fs::read_to_string(s.slot_path(s.slot_for("tx-1"))).unwrap();
+        assert!(
+            !raw.contains("txnSeq") && !raw.contains("markersSentMs"),
+            "{raw}"
+        );
+        s.add_partitions("tx-1", 42, 3, &orders(), 1).unwrap();
+        assert_eq!(s.snapshot()["tx-1"].txn_seq, 1);
+    }
+
     #[test]
     fn complete_without_prepare_is_invalid() {
         let (_t, s) = store();
@@ -1836,6 +2067,8 @@ mod tests {
                 groups: vec![],
                 last_pid: NO_PRODUCER_ID,
                 last_epoch: NO_PRODUCER_EPOCH,
+                txn_seq: 0,
+                markers_sent_ms: 0,
             },
         );
         s.persist_slot(slot, &slot_state).unwrap();

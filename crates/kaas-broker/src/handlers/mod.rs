@@ -233,6 +233,18 @@ pub(crate) mod test_cluster {
         brokers: &[&str],
         leaders: &[(&str, i32, &str)],
     ) {
+        let brokers: Vec<(&str, BrokerHealth)> =
+            brokers.iter().map(|b| (*b, BrokerHealth::Alive)).collect();
+        write_health(cluster_dir, version, &brokers, leaders);
+    }
+
+    /// [`write`], with each broker's health given.
+    pub fn write_health(
+        cluster_dir: &Path,
+        version: u32,
+        brokers: &[(&str, BrokerHealth)],
+        leaders: &[(&str, i32, &str)],
+    ) {
         let a = Assignment {
             controller_epoch: 1,
             assignment_version: i64::from(version),
@@ -240,9 +252,9 @@ pub(crate) mod test_cluster {
             controller: SELF.to_owned(),
             brokers: brokers
                 .iter()
-                .map(|id| BrokerAssignment {
+                .map(|(id, health)| BrokerAssignment {
                     id: (*id).to_owned(),
-                    health: BrokerHealth::Alive,
+                    health: *health,
                     last_seen: "x".to_owned(),
                 })
                 .collect(),
