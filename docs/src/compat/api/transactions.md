@@ -343,6 +343,12 @@ a marker found after its transaction completed is dropped; a peer that
 doesn't ack isn't waited for; a live copy holds the transaction and a
 dead broker's doesn't; an unacknowledged marker is queued again for the
 new leader) and the ack tests in `crates/kaas-broker/src/marker_watcher.rs`;
+`bins/kaas/tests/txn_two_brokers.rs` (two brokers sharing a cluster
+directory, each on its real marker watcher, over TCP: back-to-back
+transactions alternating commit and abort on the other broker's partition
+keep their outcomes for a `read_committed` fetch, at the production poll and
+with a slow peer; before gh #348 the committed transactions' records came
+back aborted, or the reverse);
 `bins/kaas/tests/eos_v2.rs` (commit path visible to `read_committed`,
 abort path populates `AbortedTransactions[]`).
 
