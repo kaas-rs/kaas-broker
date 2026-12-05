@@ -87,36 +87,37 @@ pub trait GroupAssignmentSource: Send + Sync + 'static {
 
 /// EndTxn's offset step: materialise or discard what `TxnOffsetCommit` staged.
 ///
-/// A group this broker no longer coordinates loses its staged offsets, rather
-/// than writing them. The commit merges into this broker's cache and rewrites
-/// the whole file, so a stale coordinator's retry, once its assignment view has
+/// Only a group's coordinator writes its file. Elsewhere this forgets what it
+/// cached for the group instead: a commit merges into the cache and rewrites the
+/// whole file, so a stale coordinator's retry, once its assignment view had
 /// caught up with the fence, would roll offsets back and erase others (gh #318).
+/// The staged offsets stay in the file, but nothing settles them there: the
+/// transaction's coordinator is the only broker that runs this (gh #340).
 impl crate::txn_state::TxnOffsetHook for Manager {
     fn on_end_txn(&self, group_id: &str, producer_id: i64, commit: bool) -> std::io::Result<()> {
-        if !commit {
-            self.offsets.discard_pending(group_id, producer_id);
-            return Ok(());
-        }
         if !self.is_coordinator(group_id) {
-            if self.offsets.pending_for(group_id, producer_id).is_some() {
+            if self.offsets.forget(group_id, producer_id) {
                 tracing::warn!(
                     group_id,
                     producer_id,
-                    "txn offset hook: group moved off this broker; dropping its staged offsets"
+                    "txn offset hook: group moved off this broker; its staged offsets are \
+                     left in its file, unsettled"
                 );
-                self.offsets.discard_pending(group_id, producer_id);
             }
             return Ok(());
         }
-        self.offsets
-            .commit_pending(group_id, producer_id)
-            .inspect_err(|err| {
-                tracing::warn!(
-                    group_id, producer_id, %err,
-                    "txn offset hook: commit_pending failed; staged offsets remain \
-                     pending and the transaction stays prepared"
-                );
-            })
+        let settled = if commit {
+            self.offsets.commit_pending(group_id, producer_id)
+        } else {
+            self.offsets.discard_pending(group_id, producer_id)
+        };
+        settled.inspect_err(|err| {
+            tracing::warn!(
+                group_id, producer_id, commit, %err,
+                "txn offset hook: staged offsets not settled; they stay staged and \
+                 the transaction stays prepared"
+            );
+        })
     }
 }
 
@@ -426,10 +427,9 @@ impl Manager {
 
     /// Persist committed offsets for a group. The handler does the
     /// codec → `(key, value)` translation; this method writes them
-    /// through to the store. Returns a tuple of `(group-level error,
-    /// per-key write success)` so the handler can encode partition
-    /// responses. The `metadata` map is keyed identically to
-    /// `offsets` — empty strings map to the wire null sentinel.
+    /// through to the store and answers the group-level error code. The
+    /// `metadata` map is keyed identically to `offsets` — empty strings
+    /// map to the wire null sentinel.
     pub fn offset_commit(
         &self,
         group_id: &str,
@@ -439,36 +439,30 @@ impl Manager {
         if !self.is_coordinator(group_id) {
             return 16;
         }
-        match self
+        let res = self
             .offsets
-            .commit_with_metadata(group_id, offsets, metadata)
-        {
-            Ok(()) => 0,
-            // gh #167: a fenced write means our assignment view is
-            // stale and another broker coordinates this group now —
-            // exactly what NOT_COORDINATOR tells the client, which
-            // then re-runs FindCoordinator instead of retrying here.
-            Err(e)
-                if e.get_ref()
-                    .is_some_and(|inner| inner.is::<crate::offset_store::FencedOffsetWrite>()) =>
-            {
-                16
-            }
-            Err(e)
-                if e.get_ref()
-                    .is_some_and(|inner| inner.is::<crate::offset_store::GroupIdTooLong>()) =>
-            {
-                24 // INVALID_GROUP_ID
-            }
-            // A write that failed mustn't be acked: the client would treat the
-            // offset as committed, and after a restart it reads as never
-            // committed. COORDINATOR_NOT_AVAILABLE is retriable (gh #314
-            // verification; this used to answer 0 for ENOSPC or EIO).
-            Err(e) => {
-                tracing::warn!(group = group_id, error = %e, "offset commit write failed");
-                15
-            }
+            .commit_with_metadata(group_id, offsets, metadata);
+        offset_write_code(group_id, "offset commit", res)
+    }
+
+    /// Stage a transaction's offsets (`TxnOffsetCommit`, key 28), invisible
+    /// until `EndTxn` commits them. They are in the group's file once this
+    /// answers 0, so a restart in between doesn't lose them (gh #317). The
+    /// codes are [`Self::offset_commit`]'s.
+    pub fn txn_offset_commit(
+        &self,
+        group_id: &str,
+        producer_id: i64,
+        offsets: HashMap<String, i64>,
+        metadata: HashMap<String, String>,
+    ) -> i16 {
+        if !self.is_coordinator(group_id) {
+            return 16;
         }
+        let res =
+            self.offsets
+                .store_pending_with_metadata(group_id, producer_id, offsets, metadata);
+        offset_write_code(group_id, "txn offset commit", res)
     }
 
     /// `COORDINATOR_LOAD_IN_PROGRESS` (14) if this broker coordinates the group
@@ -596,7 +590,6 @@ impl Manager {
     pub fn purge_topic_offsets(&self, topic: &str) -> (usize, Vec<String>) {
         let mut ids = self.offsets.group_ids_on_disk();
         ids.extend(self.groups.iter().map(|kv| kv.key().clone()));
-        ids.extend(self.offsets.groups_with_pending());
         ids.sort();
         ids.dedup();
 
@@ -668,6 +661,37 @@ pub struct CoordinatorResolution {
     pub host: String,
     pub port: i32,
     pub error_code: i16,
+}
+
+/// The group-level code for an offset write: committed or staged.
+fn offset_write_code(group_id: &str, what: &str, res: std::io::Result<()>) -> i16 {
+    match res {
+        Ok(()) => 0,
+        // gh #167: a fenced write means our assignment view is
+        // stale and another broker coordinates this group now —
+        // exactly what NOT_COORDINATOR tells the client, which
+        // then re-runs FindCoordinator instead of retrying here.
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|inner| inner.is::<crate::offset_store::FencedOffsetWrite>()) =>
+        {
+            16
+        }
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|inner| inner.is::<crate::offset_store::GroupIdTooLong>()) =>
+        {
+            24 // INVALID_GROUP_ID
+        }
+        // A write that failed mustn't be acked: the client would treat the
+        // offset as committed, and after a restart it reads as never
+        // committed. COORDINATOR_NOT_AVAILABLE is retriable (gh #314
+        // verification; this used to answer 0 for ENOSPC or EIO).
+        Err(e) => {
+            tracing::warn!(group = group_id, error = %e, "{what} write failed");
+            15
+        }
+    }
 }
 
 /// `LeaveGroup` result — `group_error` is the top-level error,
@@ -995,7 +1019,9 @@ mod tests {
     }
 
     /// gh #318: the hook the broker installs. An abort discards; a commit
-    /// writes, or fails with the offsets still staged for the retry.
+    /// writes. Either fails with the offsets still staged for the retry:
+    /// staged offsets left in the file after an abort would be committed by
+    /// the producer's next transaction (gh #317).
     #[test]
     fn the_offset_hook_commits_discards_and_reports_failure() {
         use crate::txn_state::TxnOffsetHook;
@@ -1014,19 +1040,23 @@ mod tests {
                 .copied()
         };
 
-        m.offsets.store_pending("g", 7, staged());
+        m.offsets.store_pending("g", 7, staged()).unwrap();
         m.on_end_txn("g", 7, false).unwrap();
         assert!(m.offsets.pending_for("g", 7).is_none());
         assert_eq!(committed(&m), Some(-1));
 
         // A directory that can't be written.
+        m.offsets.store_pending("g", 7, staged()).unwrap();
         let dir = tmp.path().join("__consumer_offsets");
+        let aside = tmp.path().join("aside");
+        std::fs::rename(&dir, &aside).unwrap();
         std::fs::write(&dir, b"x").unwrap();
-        m.offsets.store_pending("g", 7, staged());
+        assert!(m.on_end_txn("g", 7, false).is_err());
         assert!(m.on_end_txn("g", 7, true).is_err());
         assert!(m.offsets.pending_for("g", 7).is_some());
 
         std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
         m.on_end_txn("g", 7, true).unwrap();
         assert_eq!(committed(&m), Some(555));
         // Idempotent: a retry after a later step failed finds nothing staged.
@@ -1034,9 +1064,10 @@ mod tests {
         assert_eq!(committed(&m), Some(555));
     }
 
-    /// gh #318: a group that has moved off this broker drops its staged
-    /// offsets rather than writing them. A commit rewrites the whole file from
-    /// this broker's cache, which would roll the new coordinator's offsets back.
+    /// gh #318: a group that has moved off this broker isn't written from
+    /// here. A commit rewrites the whole file from this broker's cache, which
+    /// would roll the new coordinator's offsets back. Its staged offsets stay
+    /// in the file, for the coordinator (gh #317).
     #[test]
     fn the_offset_hook_never_writes_a_group_this_broker_doesnt_coordinate() {
         use crate::txn_state::TxnOffsetHook;
@@ -1057,12 +1088,17 @@ mod tests {
             0
         );
         m.offsets
-            .store_pending("g", 7, HashMap::from([(key.clone(), 555)]));
+            .store_pending("g", 7, HashMap::from([(key.clone(), 555)]))
+            .unwrap();
         m.set_group_assignment_source(Arc::new(Nobody));
 
         m.on_end_txn("g", 7, true).unwrap();
-        assert!(m.offsets.pending_for("g", 7).is_none());
+        assert!(!m.offsets.has_group("g"), "the cache wasn't dropped");
         let fresh = OffsetStore::new(tmp.path());
+        assert_eq!(
+            fresh.pending_for("g", 7),
+            Some(HashMap::from([(key.clone(), 555)]))
+        );
         let spec = FetchSpec {
             topic: "t".to_owned(),
             partitions: vec![0],

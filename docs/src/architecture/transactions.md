@@ -329,7 +329,11 @@ replacement for Apache's `__transaction_state` topic.
 
 `TxnOffsetCommit` (key 28) stages consumer offsets in a **pending**
 layer keyed by `(group ID, PID)` in the offset store — invisible to
-`OffsetFetch` until `EndTxn` commits. `AddOffsetsToTxn` (key 25)
+`OffsetFetch` until `EndTxn` commits. The staged offsets are kept in the
+group's offset file next to the committed ones, so a restart or a
+coordinator move before `EndTxn` finds them (gh #317), and committing them
+is one rewrite of that file: a crash leaves them staged or committed, never
+both or neither. `AddOffsetsToTxn` (key 25)
 records which groups the transaction will touch, so the EndTxn offset
 hook knows exactly which pending sets to commit or discard. The hook is
 idempotent, since a retry or the reconcile can run it again.

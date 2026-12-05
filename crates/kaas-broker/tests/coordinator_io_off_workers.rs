@@ -28,7 +28,8 @@ use kaas_broker::{
     AddOffsetsToTxnHandler, AddPartitionsToTxnHandler, Broker, DeleteGroupsHandler,
     DescribeGroupsHandler, EndTxnHandler, InitProducerIdHandler, JoinGroupHandler,
     OffsetCommitHandler, OffsetDeleteHandler, OffsetFetchHandler, ProduceHandler,
-    ProducerIdAllocator, TopicMeta, TopicRegistry, PID_BLOCK, PRODUCER_ID_DIR,
+    ProducerIdAllocator, TopicMeta, TopicRegistry, TxnOffsetCommitHandler, PID_BLOCK,
+    PRODUCER_ID_DIR,
 };
 use kaas_codec::api::common::{write_array_len, write_str};
 use kaas_codec::api::{
@@ -329,6 +330,29 @@ async fn offset_commit_stays_off_the_workers() {
     parks_nothing(&held.gate, &task).await;
     task.await.unwrap();
     held.thread.join().unwrap();
+}
+
+/// gh #317: TxnOffsetCommit writes the group's file now, behind the same lock.
+#[tokio::test]
+async fn txn_offset_commit_stays_off_the_workers() {
+    let c = cluster();
+    let held = hold_group_lock(&c);
+    let mut body = BytesMut::new();
+    write_str(&mut body, TXN, false).unwrap();
+    write_str(&mut body, GROUP, false).unwrap();
+    write_i64(&mut body, 1); // producer id
+    write_i16(&mut body, 0); // producer epoch
+    write_array_len(&mut body, 1, false).unwrap();
+    write_str(&mut body, TOPIC, false).unwrap();
+    write_array_len(&mut body, 1, false).unwrap();
+    write_i32(&mut body, 0);
+    write_i64(&mut body, 9);
+    write_i16(&mut body, -1); // null metadata
+    let task = request(TxnOffsetCommitHandler::new(c.broker.clone()), 0, body);
+    parks_nothing(&held.gate, &task).await;
+    task.await.unwrap();
+    held.thread.join().unwrap();
+    assert_eq!(c.mgr.offsets.pending_for(GROUP, 1), Some(one_offset(9)));
 }
 
 #[tokio::test]

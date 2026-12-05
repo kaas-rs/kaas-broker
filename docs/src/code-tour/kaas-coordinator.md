@@ -14,7 +14,8 @@ committed offsets from every owned group, gh #240),
 `offset_store.rs` (per-group JSON files under
 `<KAAS_CLUSTER_DIR>/__consumer_offsets/<group>.json` — moved under the
 cluster dir by gh #223 — plus the **pending** layer that stages
-transactional offsets keyed by `(groupID, PID)` until EndTxn commits them).
+transactional offsets keyed by `(groupID, PID)` until EndTxn commits them,
+kept in the same file so they survive a restart, gh #317).
 
 **Transaction side**: `txn_state.rs` (per-`transactional.id` entries,
 slot-sharded across `txn_state/slot-N.json`; all transitions are atomic

@@ -9,33 +9,39 @@
 //! adoption shim for the pre-fix layout was dropped under the pre-v1
 //! no-backcompat policy: upgrading across gh #223 is a fresh deploy.
 //!
-//! One on-disk schema: the gh #21 v2 envelope
-//! `{"offsets":{...}, "metadata":{...}}`. The legacy v1 plain
-//! `map[string]int64` fallback was dropped under the pre-v1
-//! no-backcompat policy, so **every writer must go through
+//! One on-disk schema: the gh #21 v2 envelope, [`GroupOffsets`]. The
+//! legacy v1 plain `map[string]int64` fallback was dropped under the
+//! pre-v1 no-backcompat policy, so **every writer must go through
 //! `write_group`** — serde ignores unknown fields, which means a
 //! stray v1-shaped write decodes back as an empty group instead of
 //! failing, silently losing every offset in it (that was
 //! `delete_partitions` until gh #240).
 //!
-//! Three layers of state:
+//! What a group's file holds, and so what its cache entry holds:
 //!
-//! 1. The visible cache + metadata maps backed by `<group>.json`.
-//!    `Commit` / `commit_with_metadata` writes here; `fetch` /
-//!    `fetch_metadata` reads here. A group's file is pulled in the
-//!    first time any of those touches it (`ensure_loaded`), not only
-//!    when the group joins: the cache is write-through, so for a cached
-//!    group it is the authority, and for an uncached one the file is.
-//! 2. The transactional **pending** layer keyed on `(group_id, pid)`
-//!    — `store_pending` stages, `commit_pending` materialises into
-//!    layer 1, `discard_pending` drops. Memory-only: an unfinished
-//!    transaction reset on broker restart (matches Apache's "in-
-//!    flight offsets aren't recovered" contract).
-//! 3. The on-disk file. Lock is dropped before disk I/O — the
-//!    "snap then write" pattern, so a concurrent `fetch` doesn't
-//!    block on filesystem latency.
+//! 1. The committed offsets and their metadata. `commit` /
+//!    `commit_with_metadata` write them; `fetch` / `fetch_metadata` read
+//!    them. A group's file is pulled in the first time anything touches
+//!    it (`ensure_loaded`), not only when the group joins: the cache is
+//!    write-through, so for a cached group it is the authority, and for
+//!    an uncached one the file is.
+//! 2. The transactional **pending** offsets, per producer id —
+//!    `store_pending` stages, `commit_pending` materialises into the
+//!    committed set, `discard_pending` drops. They are in the file so a
+//!    restart or a coordinator move between `TxnOffsetCommit` and
+//!    `EndTxn` finds them, as Apache's coordinator finds them replaying
+//!    `__consumer_offsets` (gh #317). They used to be memory-only, and an
+//!    `EndTxn(commit)` after a restart committed the transaction's records
+//!    without its offsets, so an EOS app reprocessed its input.
+//!
+//! Every change is one rewrite of the file, so committing staged
+//! offsets moves them from one part to the other in a single rename: a
+//! crash leaves them staged or committed, never both or neither. The
+//! lock on the in-memory state is dropped before disk I/O — the "snap
+//! then write" pattern, so a concurrent `fetch` doesn't block on
+//! filesystem latency.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 
@@ -79,6 +85,13 @@ fn key_has_topic(key: &str, topic: &str) -> bool {
     }
 }
 
+/// Remove `topic`'s keys from `map`, answering how many went.
+fn drop_topic_keys<V>(map: &mut HashMap<String, V>, topic: &str) -> usize {
+    let before = map.len();
+    map.retain(|k, _| !key_has_topic(k, topic));
+    before.saturating_sub(map.len())
+}
+
 /// gh #167 handoff fence: the assignment under which the writer
 /// believed itself coordinator, compared lexicographically —
 /// `controller_epoch` orders across controller reigns,
@@ -111,52 +124,88 @@ pub struct FencedOffsetWrite {
     pub local: FenceStamp,
 }
 
-/// gh #21 v2 envelope — the only shape written or read. Note the
-/// serde default: an unrecognised payload (e.g. the old v1 plain map)
-/// decodes as an empty envelope rather than erroring, which is why
-/// nothing may write any other shape. The gh #167 `fence` field is
-/// additive: files written before it decode as the zero stamp, which
-/// any writer may overwrite.
-#[derive(Debug, Serialize, Deserialize, Default)]
-struct OffsetFileV2 {
+/// One group's offsets: the gh #21 v2 envelope, the only shape written
+/// or read, and what the group's cache entry holds. Note the serde
+/// defaults: an unrecognised payload (e.g. the old v1 plain map) decodes
+/// as an empty group rather than erroring, which is why nothing may
+/// write any other shape.
+///
+/// The gh #167 `fence` and the gh #317 `pending` are additive: a file
+/// written before them decodes as the zero stamp, which any writer may
+/// overwrite, and with nothing staged. A broker that predates `pending`
+/// ignores it and drops it on its next write, so a rolling update loses
+/// what was staged across it, as every restart did before.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GroupOffsets {
     #[serde(default)]
     offsets: HashMap<String, i64>,
+    /// Mirrors `offsets`. Empty strings are stored as "no entry", so the
+    /// wire null sentinel round-trips.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     metadata: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "FenceStamp::is_zero")]
     fence: FenceStamp,
+    /// What `TxnOffsetCommit` staged, keyed on producer id. Not visible to
+    /// a fetch until the transaction commits.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pending: HashMap<i64, PendingOffsets>,
+}
+
+impl GroupOffsets {
+    /// Merge in committed offsets and their metadata, where an empty
+    /// value clears the entry. Answers whether anything moved.
+    fn commit(&mut self, offsets: HashMap<String, i64>, metadata: HashMap<String, String>) -> bool {
+        let mut changed = false;
+        for (k, v) in offsets {
+            changed |= self.offsets.insert(k, v) != Some(v);
+        }
+        for (k, v) in metadata {
+            changed |= if v.is_empty() {
+                self.metadata.remove(&k).is_some()
+            } else {
+                self.metadata.insert(k, v.clone()) != Some(v)
+            };
+        }
+        changed
+    }
+
+    /// Drop every offset of `topic`, committed and staged. Answers how
+    /// many committed ones went, and whether anything did.
+    fn drop_topic(&mut self, topic: &str) -> (usize, bool) {
+        let removed = drop_topic_keys(&mut self.offsets, topic);
+        let mut changed = removed > 0;
+        changed |= drop_topic_keys(&mut self.metadata, topic) > 0;
+        for staged in self.pending.values_mut() {
+            changed |= drop_topic_keys(&mut staged.offsets, topic) > 0;
+            changed |= drop_topic_keys(&mut staged.metadata, topic) > 0;
+        }
+        self.pending
+            .retain(|_, staged| !staged.offsets.is_empty() || !staged.metadata.is_empty());
+        (removed, changed)
+    }
+}
+
+/// What `TxnOffsetCommit` staged for one `(group, producer)`. An empty
+/// metadata value is kept: it clears the entry when committed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PendingOffsets {
+    #[serde(default)]
+    offsets: HashMap<String, i64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    metadata: HashMap<String, String>,
 }
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// `group → offset_key → offset`.
-    cache: HashMap<String, HashMap<String, i64>>,
-    /// `group → offset_key → metadata`. Mirrors `cache` shape; empty
-    /// strings are stored as "no entry" so the wire null sentinel
-    /// round-trips.
-    metadata: HashMap<String, HashMap<String, String>>,
-    /// gh #27 in-flight transactional offset commits keyed on
-    /// `(group_id, producer_id)`. Memory-only.
-    pending: HashMap<PendingKey, PendingOffsets>,
+    /// Every group read or written here, as its file holds it: an entry
+    /// only ever holds what a write put on disk or a read found there.
+    groups: HashMap<String, GroupOffsets>,
     /// Groups whose last write failed or was fenced. The cache still holds
     /// what was last known to be on disk, but a write that failed after its
     /// rename can have left the file ahead of it, so the gh #167
     /// skip-unchanged fast path must not fire for these: "unchanged" is only
     /// unchanged relative to the cache.
-    dirty: std::collections::HashSet<String>,
-}
-
-/// What `TxnOffsetCommit` staged for one `(group, producer)`.
-#[derive(Debug, Default)]
-struct PendingOffsets {
-    offsets: HashMap<String, i64>,
-    metadata: HashMap<String, String>,
-}
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-struct PendingKey {
-    group_id: String,
-    producer_id: i64,
+    dirty: HashSet<String>,
 }
 
 /// A group id too long to be a file name. Apache allows it; kaas keeps each
@@ -315,9 +364,7 @@ impl OffsetStore {
     fn on_disk_fence(&self, group_id: &str) -> Option<FenceStamp> {
         let path = self.dir().join(group_file_name(group_id));
         let data = std::fs::read(&path).ok()?;
-        serde_json::from_slice::<OffsetFileV2>(&data)
-            .ok()
-            .map(|f| f.fence)
+        decode_group_file(&data).ok().map(|g| g.fence)
     }
 
     fn dir(&self) -> PathBuf {
@@ -328,97 +375,127 @@ impl OffsetStore {
 
     /// Stage offsets from `TxnOffsetCommit` (key 28). They are NOT
     /// visible to `OffsetFetch` until `commit_pending` runs.
-    pub fn store_pending(&self, group_id: &str, producer_id: i64, offsets: HashMap<String, i64>) {
-        self.store_pending_with_metadata(group_id, producer_id, offsets, HashMap::new());
+    pub fn store_pending(
+        &self,
+        group_id: &str,
+        producer_id: i64,
+        offsets: HashMap<String, i64>,
+    ) -> io::Result<()> {
+        self.store_pending_with_metadata(group_id, producer_id, offsets, HashMap::new())
     }
 
     /// [`Self::store_pending`] with each offset's metadata string, which is
     /// committed along with it (gh #326). An empty value clears the entry, as
     /// in [`Self::commit_with_metadata`].
+    ///
+    /// The offsets are in the group's file when this answers `Ok`, so a
+    /// restart before `EndTxn` finds them (gh #317). A failure stages
+    /// nothing new, and the client's retry stages them again.
     pub fn store_pending_with_metadata(
         &self,
         group_id: &str,
         producer_id: i64,
-        offsets: HashMap<String, i64>,
-        metadata: HashMap<String, String>,
-    ) {
-        let key = PendingKey {
-            group_id: group_id.to_owned(),
-            producer_id,
-        };
-        // Under the same lock as `purge_topic`'s drop, so an offset staged as its
-        // topic is deleted is either refused here or dropped there (gh #335).
-        let mut s = self.state.write();
-        let slot = s.pending.entry(key).or_default();
-        slot.offsets.extend(
-            offsets
-                .into_iter()
-                .filter(|(k, _)| self.partition_exists(k)),
-        );
-        slot.metadata.extend(
-            metadata
-                .into_iter()
-                .filter(|(k, _)| self.partition_exists(k)),
-        );
+        mut offsets: HashMap<String, i64>,
+        mut metadata: HashMap<String, String>,
+    ) -> io::Result<()> {
+        let _writer = self.write_lock(group_id);
+        // Under the lock, as for a commit, so an offset staged as its topic is
+        // deleted is either refused here or dropped by the purge (gh #335).
+        offsets.retain(|k, _| self.partition_exists(k));
+        metadata.retain(|k, _| self.partition_exists(k));
+        if offsets.is_empty() && metadata.is_empty() {
+            return Ok(());
+        }
+        self.update_locked(group_id, |group| {
+            let staged = group.pending.entry(producer_id).or_default();
+            let mut changed = false;
+            for (k, v) in offsets {
+                changed |= staged.offsets.insert(k, v) != Some(v);
+            }
+            for (k, v) in metadata {
+                changed |= staged.metadata.insert(k, v.clone()) != Some(v);
+            }
+            changed
+        })
     }
 
     /// Materialise the staged offsets for `(group, pid)` as committed.
     /// Called from the `EndTxn(commit)` handler. Idempotent.
+    ///
+    /// One write moves them from staged to committed (gh #317), and until it
+    /// lands they stay staged, so a failed write can be retried (gh #318).
+    /// Removing them first lost them, and the caller had no way to know.
     pub fn commit_pending(&self, group_id: &str, producer_id: i64) -> io::Result<()> {
-        let key = PendingKey {
-            group_id: group_id.to_owned(),
-            producer_id,
-        };
-        // Read under the lock, so a purge can't drop them between the read and the
-        // write (gh #335).
-        let _writer = self.write_lock(group_id);
-        // They stay staged until the commit is durable, so a failed write can
-        // be retried (gh #318). Removing them first lost them, and the caller
-        // had no way to know.
-        let Some((offsets, metadata)) = self
-            .state
-            .read()
-            .pending
-            .get(&key)
-            .map(|p| (p.offsets.clone(), p.metadata.clone()))
-        else {
-            return Ok(());
-        };
-        self.commit_locked(group_id, offsets, metadata)?;
-        self.state.write().pending.remove(&key);
-        Ok(())
-    }
-
-    /// The groups holding staged offsets. A purge has to reach these too: one with
-    /// no file and no members has nothing else to show for itself.
-    pub fn groups_with_pending(&self) -> Vec<String> {
-        let s = self.state.read();
-        s.pending.keys().map(|k| k.group_id.clone()).collect()
+        self.settle_pending(group_id, producer_id, true)
     }
 
     /// Drop staged offsets for `(group, pid)` without materialising.
-    /// Called from `EndTxn(abort)`. Idempotent.
-    pub fn discard_pending(&self, group_id: &str, producer_id: i64) {
-        let key = PendingKey {
-            group_id: group_id.to_owned(),
-            producer_id,
-        };
-        self.state.write().pending.remove(&key);
+    /// Called from `EndTxn(abort)`. Idempotent. A failure leaves them
+    /// staged, so the transaction stays prepared and this runs again:
+    /// left in the file, they would be committed by the producer's next
+    /// transaction.
+    pub fn discard_pending(&self, group_id: &str, producer_id: i64) -> io::Result<()> {
+        self.settle_pending(group_id, producer_id, false)
+    }
+
+    fn settle_pending(&self, group_id: &str, producer_id: i64, commit: bool) -> io::Result<()> {
+        // Nothing can be staged for a group with no file.
+        if !group_id_fits(group_id) {
+            return Ok(());
+        }
+        // Read under the lock, so a purge can't drop them between the read and
+        // the write (gh #335).
+        let _writer = self.write_lock(group_id);
+        // The file is the authority on what's staged: after a restart, or once
+        // the group has moved here, nothing is cached yet.
+        self.ensure_loaded(group_id)?;
+        let staged = self
+            .state
+            .read()
+            .groups
+            .get(group_id)
+            .is_some_and(|g| g.pending.contains_key(&producer_id));
+        if !staged {
+            return Ok(());
+        }
+        self.update_locked(group_id, |group| {
+            if let Some(mut staged) = group.pending.remove(&producer_id) {
+                if commit {
+                    staged.offsets.retain(|k, _| self.partition_exists(k));
+                    staged.metadata.retain(|k, _| self.partition_exists(k));
+                    group.commit(staged.offsets, staged.metadata);
+                }
+            }
+            true
+        })
     }
 
     /// Read-only snapshot of staged offsets for `(group, pid)`.
     /// Exposed for tests; production wires `commit_pending` /
     /// `discard_pending`. Returns `None` when no pending entry exists.
     pub fn pending_for(&self, group_id: &str, producer_id: i64) -> Option<HashMap<String, i64>> {
-        let key = PendingKey {
-            group_id: group_id.to_owned(),
-            producer_id,
-        };
+        self.ensure_loaded_for_read(group_id);
         self.state
             .read()
+            .groups
+            .get(group_id)?
             .pending
-            .get(&key)
+            .get(&producer_id)
             .map(|p| p.offsets.clone())
+    }
+
+    /// Drop what's cached for a group this broker doesn't coordinate,
+    /// answering whether that included offsets `producer_id` staged. Its
+    /// file is its coordinator's, staged offsets included: a write from
+    /// here would roll back that broker's commits, and if the group comes
+    /// back, its first touch reads the file afresh.
+    pub fn forget(&self, group_id: &str, producer_id: i64) -> bool {
+        let _writer = self.write_lock(group_id);
+        let mut s = self.state.write();
+        s.dirty.remove(group_id);
+        s.groups
+            .remove(group_id)
+            .is_some_and(|g| g.pending.contains_key(&producer_id))
     }
 
     // --- committed --------------------------------------------------
@@ -437,61 +514,48 @@ impl OffsetStore {
     pub fn commit_with_metadata(
         &self,
         group_id: &str,
-        offsets: HashMap<String, i64>,
-        metadata: HashMap<String, String>,
-    ) -> io::Result<()> {
-        let _writer = self.write_lock(group_id);
-        self.commit_locked(group_id, offsets, metadata)
-    }
-
-    /// [`Self::commit_with_metadata`] for a caller holding the group's write lock.
-    fn commit_locked(
-        &self,
-        group_id: &str,
         mut offsets: HashMap<String, i64>,
         mut metadata: HashMap<String, String>,
+    ) -> io::Result<()> {
+        let _writer = self.write_lock(group_id);
+        offsets.retain(|k, _| self.partition_exists(k));
+        metadata.retain(|k, _| self.partition_exists(k));
+        self.update_locked(group_id, |group| group.commit(offsets, metadata))
+    }
+
+    /// Apply `change` to the group and write its file, unless `change`
+    /// answers that nothing moved. The caller holds [`Self::write_lock`].
+    fn update_locked(
+        &self,
+        group_id: &str,
+        change: impl FnOnce(&mut GroupOffsets) -> bool,
     ) -> io::Result<()> {
         if !group_id_fits(group_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, GroupIdTooLong));
         }
-        offsets.retain(|k, _| self.partition_exists(k));
-        metadata.retain(|k, _| self.partition_exists(k));
-        // The merge below rewrites the whole file from the cache entry,
-        // so an entry that doesn't hold the file yet would erase every
-        // offset this commit doesn't name.
+        // The write replaces the whole file from the cache entry, so an
+        // entry that doesn't hold the file yet would erase everything this
+        // change doesn't name.
         self.ensure_loaded(group_id)?;
-        let (merged_offsets, merged_meta, changed) = {
+        let (mut group, dirty) = {
             let s = self.state.read();
-            let mut merged = s.cache.get(group_id).cloned().unwrap_or_default();
-            let mut merged_meta = s.metadata.get(group_id).cloned().unwrap_or_default();
-            let mut changed = false;
-            for (k, v) in offsets {
-                if merged.insert(k, v) != Some(v) {
-                    changed = true;
-                }
-            }
-            for (k, v) in metadata {
-                if v.is_empty() {
-                    changed |= merged_meta.remove(&k).is_some();
-                } else if merged_meta.insert(k, v.clone()) != Some(v) {
-                    changed = true;
-                }
-            }
-            (merged, merged_meta, changed || s.dirty.contains(group_id))
+            (
+                s.groups.get(group_id).cloned().unwrap_or_default(),
+                s.dirty.contains(group_id),
+            )
         };
 
         // gh #167 (write amplification): an idle consumer re-commits
-        // the same offsets every interval; when the merge moved
+        // the same offsets every interval; when the change moved
         // nothing the on-disk file is already right, so skip the
         // rewrite entirely. Correct because the cache only holds what
-        // a successful write put on disk, and the dirty set (folded
-        // into `changed` above) excludes the groups where the file may
-        // have moved anyway.
-        if !changed {
+        // a successful write put on disk, and the dirty set excludes
+        // the groups where the file may have moved anyway.
+        if !change(&mut group) && !dirty {
             return Ok(());
         }
 
-        self.write_and_cache(group_id, merged_offsets, merged_meta)
+        self.write_and_cache(group_id, group)
     }
 
     /// Write the group's file, and only then update the cache, so a failed
@@ -499,30 +563,19 @@ impl OffsetStore {
     /// used to move first: after a failed commit a fetch answered the
     /// unwritten value, and a restart answered the old one. The caller holds
     /// [`Self::write_lock`].
-    fn write_and_cache(
-        &self,
-        group_id: &str,
-        offsets: HashMap<String, i64>,
-        metadata: HashMap<String, String>,
-    ) -> io::Result<()> {
-        self.write_group(group_id, offsets.clone(), metadata.clone())?;
-        let mut s = self.state.write();
-        s.cache.insert(group_id.to_owned(), offsets);
-        s.metadata.insert(group_id.to_owned(), metadata);
+    fn write_and_cache(&self, group_id: &str, mut group: GroupOffsets) -> io::Result<()> {
+        self.write_group(group_id, &mut group)?;
+        self.state.write().groups.insert(group_id.to_owned(), group);
         Ok(())
     }
 
     /// The single on-disk write path. Every writer goes through here so
-    /// the file is always the v2 envelope: `decode_offsets_file` accepts
+    /// the file is always the v2 envelope: `decode_group_file` accepts
     /// v2 *only*, and serde ignores unknown fields, so a plain-map write
     /// decodes back as an EMPTY group rather than failing loudly —
-    /// silent offset loss on the next coordinator load.
-    fn write_group(
-        &self,
-        group_id: &str,
-        offsets: HashMap<String, i64>,
-        metadata: HashMap<String, String>,
-    ) -> io::Result<()> {
+    /// silent offset loss on the next coordinator load. Stamps `group`
+    /// with the fence it was written under.
+    fn write_group(&self, group_id: &str, group: &mut GroupOffsets) -> io::Result<()> {
         // gh #167 handoff fence: read-compare-write, same shape as the
         // partition manifest's `write_unless_superseded`. A whole-map
         // rewrite from a stale coordinator doesn't merely roll offsets
@@ -541,13 +594,9 @@ impl OffsetStore {
                 return Err(io::Error::other(FencedOffsetWrite { on_disk, local }));
             }
         }
-        let payload = OffsetFileV2 {
-            offsets,
-            metadata,
-            fence: local,
-        };
+        group.fence = local;
         let name = group_file_name(group_id);
-        let res = atomic_write_json(&self.dir(), &name, &payload);
+        let res = atomic_write_json(&self.dir(), &name, &*group);
         let mut s = self.state.write();
         match &res {
             Ok(()) => {
@@ -565,12 +614,12 @@ impl OffsetStore {
     pub fn fetch(&self, group_id: &str, specs: &[FetchSpec]) -> HashMap<String, i64> {
         self.ensure_loaded_for_read(group_id);
         let s = self.state.read();
-        let group = s.cache.get(group_id);
+        let group = s.groups.get(group_id);
         let mut out = HashMap::new();
         for spec in specs {
             for &p in &spec.partitions {
                 let k = offset_key(&spec.topic, p);
-                let v = group.and_then(|g| g.get(&k)).copied().unwrap_or(-1);
+                let v = group.and_then(|g| g.offsets.get(&k)).copied().unwrap_or(-1);
                 out.insert(k, v);
             }
         }
@@ -583,15 +632,14 @@ impl OffsetStore {
     pub fn fetch_metadata(&self, group_id: &str, specs: &[FetchSpec]) -> HashMap<String, String> {
         self.ensure_loaded_for_read(group_id);
         let s = self.state.read();
-        let group = match s.metadata.get(group_id) {
-            None => return HashMap::new(),
-            Some(g) => g,
+        let Some(group) = s.groups.get(group_id) else {
+            return HashMap::new();
         };
         let mut out = HashMap::new();
         for spec in specs {
             for &p in &spec.partitions {
                 let k = offset_key(&spec.topic, p);
-                if let Some(v) = group.get(&k) {
+                if let Some(v) = group.metadata.get(&k) {
                     out.insert(k, v.clone());
                 }
             }
@@ -605,29 +653,31 @@ impl OffsetStore {
     pub fn fetch_all(&self, group_id: &str) -> (HashMap<String, i64>, HashMap<String, String>) {
         self.ensure_loaded_for_read(group_id);
         let s = self.state.read();
-        (
-            s.cache.get(group_id).cloned().unwrap_or_default(),
-            s.metadata.get(group_id).cloned().unwrap_or_default(),
-        )
+        s.groups
+            .get(group_id)
+            .map(|g| (g.offsets.clone(), g.metadata.clone()))
+            .unwrap_or_default()
     }
 
-    /// Does `group_id` have committed offsets, cached or on disk? The
-    /// existence test DeleteGroups needs: a group whose only trace is
-    /// its file (idle since this broker became its coordinator) still
-    /// exists.
+    /// Does `group_id` have a file, cached or on disk? The existence test
+    /// DeleteGroups needs: a group whose only trace is its file (idle
+    /// since this broker became its coordinator) still exists. So does
+    /// one with only staged offsets, as in Apache, where `TxnOffsetCommit`
+    /// creates the group.
     pub fn has_offsets(&self, group_id: &str) -> bool {
         self.ensure_loaded_for_read(group_id);
         self.has_group(group_id)
     }
 
-    /// Does the in-memory cache have any offsets for `group_id`?
+    /// Does the in-memory cache hold `group_id`?
     pub fn has_group(&self, group_id: &str) -> bool {
-        self.state.read().cache.contains_key(group_id)
+        self.state.read().groups.contains_key(group_id)
     }
 
-    /// Drop a group's offsets from cache + disk. Idempotent — deleting
-    /// an unknown group is `Ok(())` so partial-delete retries from
-    /// AdminClient don't surface spurious errors.
+    /// Drop a group's offsets, staged ones included, from cache + disk.
+    /// Idempotent — deleting an unknown group is `Ok(())` so
+    /// partial-delete retries from AdminClient don't surface spurious
+    /// errors.
     pub fn delete(&self, group_id: &str) -> io::Result<()> {
         let _writer = self.write_lock(group_id);
         let not_found_is_fine = |r: io::Result<()>| match r {
@@ -644,8 +694,7 @@ impl OffsetStore {
         }
         not_found_is_fine(crate::atomic_write::fsync_dir(&self.dir()))?;
         let mut s = self.state.write();
-        s.cache.remove(group_id);
-        s.metadata.remove(group_id);
+        s.groups.remove(group_id);
         s.dirty.remove(group_id);
         Ok(())
     }
@@ -662,29 +711,23 @@ impl OffsetStore {
     ) -> io::Result<HashMap<String, bool>> {
         let _writer = self.write_lock(group_id);
         self.ensure_loaded(group_id)?;
-        let (offsets, metadata, removed, dirty) = {
-            let s = self.state.read();
-            let Some(cached) = s.cache.get(group_id) else {
-                return Ok(HashMap::new());
-            };
-            let mut offsets = cached.clone();
-            // The metadata map mirrors the offset map; a key dropped
-            // from one must go from the other or the next commit
-            // rewrites orphan metadata for an offset that no longer
-            // exists.
-            let mut metadata = s.metadata.get(group_id).cloned().unwrap_or_default();
-            let mut removed = HashMap::new();
+        if !self.has_group(group_id) {
+            return Ok(HashMap::new());
+        }
+        let mut removed = HashMap::new();
+        self.update_locked(group_id, |group| {
             for k in keys {
-                if offsets.remove(k).is_some() {
-                    metadata.remove(k);
+                if group.offsets.remove(k).is_some() {
+                    // The metadata map mirrors the offset map; a key dropped
+                    // from one must go from the other or the next commit
+                    // rewrites orphan metadata for an offset that no longer
+                    // exists.
+                    group.metadata.remove(k);
                     removed.insert(k.clone(), true);
                 }
             }
-            (offsets, metadata, removed, s.dirty.contains(group_id))
-        };
-        if !removed.is_empty() || dirty {
-            self.write_and_cache(group_id, offsets, metadata)?;
-        }
+            !removed.is_empty()
+        })?;
         Ok(removed)
     }
 
@@ -692,7 +735,8 @@ impl OffsetStore {
     /// broker has materialised it in memory. A purge has to reach the
     /// un-materialised ones too: `load` pulls the file back into the
     /// cache the first time the group is touched, so anything left in
-    /// the file comes straight back.
+    /// the file comes straight back. Staged offsets are in the file, so
+    /// a group that only has those is here too.
     pub fn group_ids_on_disk(&self) -> Vec<String> {
         let entries = match std::fs::read_dir(self.dir()) {
             Ok(rd) => rd,
@@ -725,40 +769,15 @@ impl OffsetStore {
     /// (gh #335).
     pub fn purge_topic(&self, group_id: &str, topic: &str) -> io::Result<usize> {
         let _writer = self.write_lock(group_id);
-        {
-            let mut s = self.state.write();
-            for (key, staged) in s.pending.iter_mut() {
-                if key.group_id == group_id {
-                    staged.offsets.retain(|k, _| !key_has_topic(k, topic));
-                    staged.metadata.retain(|k, _| !key_has_topic(k, topic));
-                }
-            }
-        }
         // Cached path. The cache only holds what reached the disk, so for a
         // group this broker coordinates it is the authority.
-        let cached = {
-            let s = self.state.read();
-            s.cache.get(group_id).map(|g| {
-                let mut offsets = g.clone();
-                let mut metadata = s.metadata.get(group_id).cloned().unwrap_or_default();
-                let doomed: Vec<String> = g
-                    .keys()
-                    .filter(|k| key_has_topic(k, topic))
-                    .cloned()
-                    .collect();
-                for k in &doomed {
-                    offsets.remove(k);
-                    metadata.remove(k);
-                }
-                (doomed.len(), offsets, metadata)
-            })
-        };
-        if let Some((n, offsets, metadata)) = cached {
-            if n == 0 {
-                return Ok(0);
+        let cached = self.state.read().groups.get(group_id).cloned();
+        if let Some(mut group) = cached {
+            let (removed, changed) = group.drop_topic(topic);
+            if changed {
+                self.write_and_cache(group_id, group)?;
             }
-            self.write_and_cache(group_id, offsets, metadata)?;
-            return Ok(n);
+            return Ok(removed);
         }
         // Not in memory: rewrite the file in place. Deliberately does
         // NOT go through `load` — populating the cache here would make
@@ -768,22 +787,12 @@ impl OffsetStore {
         let Some(data) = self.read_group_file(group_id)? else {
             return Ok(0);
         };
-        let (mut offsets, metadata) = decode_offsets_file(&data)?;
-        let mut metadata = metadata.unwrap_or_default();
-        let doomed: Vec<String> = offsets
-            .keys()
-            .filter(|k| key_has_topic(k, topic))
-            .cloned()
-            .collect();
-        if doomed.is_empty() {
-            return Ok(0);
+        let mut group = decode_group_file(&data)?;
+        let (removed, changed) = group.drop_topic(topic);
+        if changed {
+            self.write_group(group_id, &mut group)?;
         }
-        for k in &doomed {
-            offsets.remove(k);
-            metadata.remove(k);
-        }
-        self.write_group(group_id, offsets, metadata)?;
-        Ok(doomed.len())
+        Ok(removed)
     }
 
     /// The bytes of `group_id`'s file, or `None` if it has none. An id too long
@@ -802,6 +811,8 @@ impl OffsetStore {
     }
 
     /// Pull `group_id`'s file into the cache unless it is cached already.
+    /// This is also where a group's staged offsets come back after a
+    /// restart or a coordinator move (gh #317).
     ///
     /// `load` only runs when a group joins here, so a group this broker
     /// coordinates but hasn't seen join since a restart or coordinator
@@ -814,20 +825,18 @@ impl OffsetStore {
     /// the cache is write-through, so whatever is cached is at least as
     /// new as the file. A missing file leaves the entry absent.
     fn ensure_loaded(&self, group_id: &str) -> io::Result<()> {
-        if self.state.read().cache.contains_key(group_id) {
+        if self.has_group(group_id) {
             return Ok(());
         }
         let Some(data) = self.read_group_file(group_id)? else {
             return Ok(());
         };
-        let (offsets, metadata) = decode_offsets_file(&data)?;
-        let mut s = self.state.write();
-        if !s.cache.contains_key(group_id) {
-            s.cache.insert(group_id.to_owned(), offsets);
-            if let Some(m) = metadata {
-                s.metadata.insert(group_id.to_owned(), m);
-            }
-        }
+        let group = decode_group_file(&data)?;
+        self.state
+            .write()
+            .groups
+            .entry(group_id.to_owned())
+            .or_insert(group);
         Ok(())
     }
 
@@ -839,7 +848,7 @@ impl OffsetStore {
     /// An error means the group's offsets may exist but can't be read. The
     /// caller must not read that as "no offsets" (gh #326).
     pub fn check_readable(&self, group_id: &str) -> io::Result<()> {
-        if self.state.read().cache.contains_key(group_id) {
+        if self.has_group(group_id) {
             return Ok(());
         }
         let _writer = self.write_lock(group_id);
@@ -855,10 +864,9 @@ impl OffsetStore {
         }
     }
 
-    /// Read a group's offsets from disk into the in-memory cache.
-    /// Called when this broker becomes coordinator for the group.
-    /// Tolerates both the gh #21 v2 envelope and the legacy v1 plain
-    /// map.
+    /// Read a group's offsets, staged ones included, from disk into the
+    /// in-memory cache. Called when this broker becomes coordinator for
+    /// the group.
     pub fn load(&self, group_id: &str) -> io::Result<()> {
         // This overwrites the cache, so a commit landing between the read and
         // the insert would be rolled back in memory, and by the next write on
@@ -867,12 +875,8 @@ impl OffsetStore {
         let Some(data) = self.read_group_file(group_id)? else {
             return Ok(());
         };
-        let (offsets, metadata) = decode_offsets_file(&data)?;
-        let mut s = self.state.write();
-        s.cache.insert(group_id.to_owned(), offsets);
-        if let Some(m) = metadata {
-            s.metadata.insert(group_id.to_owned(), m);
-        }
+        let group = decode_group_file(&data)?;
+        self.state.write().groups.insert(group_id.to_owned(), group);
         Ok(())
     }
 }
@@ -880,16 +884,8 @@ impl OffsetStore {
 /// Parse a `<group>.json` blob — the gh #21 v2 envelope only. The
 /// legacy v1 plain-map fallback was dropped under the pre-v1
 /// no-backcompat policy (every write since gh #21 emits v2).
-type OffsetsAndMetadata = (HashMap<String, i64>, Option<HashMap<String, String>>);
-
-fn decode_offsets_file(data: &[u8]) -> io::Result<OffsetsAndMetadata> {
-    let v2: OffsetFileV2 = serde_json::from_slice(data).map_err(io::Error::other)?;
-    let meta = if v2.metadata.is_empty() {
-        None
-    } else {
-        Some(v2.metadata)
-    };
-    Ok((v2.offsets, meta))
+fn decode_group_file(data: &[u8]) -> io::Result<GroupOffsets> {
+    serde_json::from_slice(data).map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -1021,7 +1017,7 @@ mod tests {
     fn pending_invisible_to_fetch_until_commit_pending() {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
-        s.store_pending("g1", 100, one("t1", 0, 555));
+        s.store_pending("g1", 100, one("t1", 0, 555)).unwrap();
         let got = s.fetch(
             "g1",
             &[FetchSpec {
@@ -1045,8 +1041,8 @@ mod tests {
     fn discard_pending_drops_unmaterialised_offsets() {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
-        s.store_pending("g1", 100, one("t1", 0, 555));
-        s.discard_pending("g1", 100);
+        s.store_pending("g1", 100, one("t1", 0, 555)).unwrap();
+        s.discard_pending("g1", 100).unwrap();
         s.commit_pending("g1", 100).unwrap(); // no-op, idempotent
         let got = s.fetch(
             "g1",
@@ -1058,8 +1054,72 @@ mod tests {
         assert_eq!(got.get("t1/0"), Some(&-1));
     }
 
+    /// gh #317: staged offsets are in the group's file, so a store opened
+    /// afresh, after a restart or on the group's new coordinator, settles
+    /// them. They used to be memory-only: after a restart EndTxn(commit)
+    /// answered 0 and the offset read -1.
+    #[test]
+    fn staged_offsets_outlive_the_store_that_staged_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        s.store_pending("g1", 100, one("t1", 0, 777)).unwrap();
+        // A plain commit rewrites the file, and keeps what's staged.
+        s.commit("g1", one("t1", 1, 10)).unwrap();
+        s.store_pending("g1", 200, one("t1", 1, 888)).unwrap();
+        drop(s);
+
+        let spec = [FetchSpec {
+            topic: "t1".to_owned(),
+            partitions: vec![0, 1],
+        }];
+        let joined = store(tmp.path());
+        joined.load("g1").unwrap();
+        assert_eq!(joined.pending_for("g1", 100), Some(one("t1", 0, 777)));
+        assert_eq!(joined.fetch("g1", &spec).get("t1/0"), Some(&-1));
+
+        let restarted = store(tmp.path());
+        restarted.commit_pending("g1", 100).unwrap();
+        let got = store(tmp.path()).fetch("g1", &spec);
+        assert_eq!(got.get("t1/0"), Some(&777));
+        assert_eq!(
+            got.get("t1/1"),
+            Some(&10),
+            "another producer's offset leaked"
+        );
+        assert!(store(tmp.path()).pending_for("g1", 100).is_none());
+
+        // The other producer's are still staged, and an abort drops them for
+        // good: left in the file, its next transaction would commit them.
+        assert!(store(tmp.path()).pending_for("g1", 200).is_some());
+        store(tmp.path()).discard_pending("g1", 200).unwrap();
+        let fresh = store(tmp.path());
+        assert!(fresh.pending_for("g1", 200).is_none());
+        assert_eq!(fresh.fetch("g1", &spec).get("t1/1"), Some(&10));
+    }
+
+    /// gh #317: a purge on a broker that hasn't cached the group rewrites its
+    /// file, so it has to reach the staged offsets there and keep the rest.
+    #[test]
+    fn a_cold_purge_reaches_staged_offsets_and_keeps_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut both = one("t1", 0, 5);
+        both.extend(one("t2", 0, 6));
+        store(tmp.path()).store_pending("g", 7, both).unwrap();
+        store(tmp.path())
+            .store_pending("g", 8, one("t1", 1, 9))
+            .unwrap();
+
+        assert_eq!(store(tmp.path()).purge_topic("g", "t1").unwrap(), 0);
+        let fresh = store(tmp.path());
+        assert_eq!(fresh.pending_for("g", 7), Some(one("t2", 0, 6)));
+        assert!(
+            fresh.pending_for("g", 8).is_none(),
+            "an emptied entry stayed"
+        );
+    }
+
     /// `delete_partitions` used to write the surviving offsets as a
-    /// plain map, which is the pre-gh #21 v1 shape. `decode_offsets_file`
+    /// plain map, which is the pre-gh #21 v1 shape. `decode_group_file`
     /// takes v2 only and serde ignores unknown fields, so the reload
     /// didn't fail — it silently produced an EMPTY group, dropping every
     /// surviving offset the moment a coordinator loaded it.
@@ -1499,7 +1559,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
         s.commit("g", one("t1", 0, 100)).unwrap();
-        s.store_pending("g", 7, one("t1", 0, 555));
+        s.store_pending("g", 7, one("t1", 0, 555)).unwrap();
 
         let heal = break_offsets_dir(tmp.path());
         s.commit_pending("g", 7).unwrap_err();
@@ -1562,7 +1622,8 @@ mod tests {
                 7,
                 one("t1", 0, 5),
                 HashMap::from([(offset_key("t1", 0), value.to_owned())]),
-            );
+            )
+            .unwrap();
             s.commit_pending("g", 7).unwrap();
         };
         stage("txn");

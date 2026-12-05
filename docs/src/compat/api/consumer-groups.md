@@ -364,9 +364,10 @@ unions results across brokers (without the filter, one broker's stale
 in-memory entry reappeared cluster-wide). Owned groups return their live
 snapshot; group-state strings match Apache's exactly (`Empty`,
 `PreparingRebalance`, `CompletingRebalance`, `Stable`, `Dead`). A group that
-isn't in memory is `Empty` if it has committed offsets on disk, and otherwise
+isn't in memory is `Empty` if it has an offsets file on disk, and otherwise
 `Dead` with no error, so `kafka-consumer-groups.sh --describe` says it doesn't
-exist (gh #304).
+exist (gh #304). Offsets a transaction has staged are in that file and count,
+as in Apache, where `TxnOffsetCommit` creates the group.
 `authorized_operations` (v3+) is Apache's: `-2147483648` ("not computed")
 unless the request sets `include_authorized_operations`, and on every error
 row; otherwise the bitfield over the group operations `Read`, `Delete` and
@@ -436,7 +437,7 @@ If the disk delete fails, the answer is the retriable `COORDINATOR_NOT_AVAILABLE
 (15) and the group is left as it was (gh #318). It used to answer 0 with the file
 still there, so the offsets came back after a restart. A group whose only trace is the
 offsets file (all members long gone) counts as existing and is deletable,
-matching Apache.
+matching Apache. Offsets a transaction has staged are in that file, and go with it.
 
 **Deviations from Apache 3.7**: None known.
 

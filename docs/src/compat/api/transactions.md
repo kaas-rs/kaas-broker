@@ -262,8 +262,10 @@ no markers (gh #318). That's safe because `Prepare*` already decided the directi
 The cost: while the write keeps failing, for instance on a full control-plane volume,
 no marker lands, so `read_committed` consumers of those partitions wait on the LSO
 until it heals.
-A group that has moved off this broker drops its staged offsets instead of writing
-them.
+A group this broker doesn't coordinate isn't written from here: its staged offsets
+stay in its file, unsettled (gh #340). An abort whose discard can't be written fails
+the same way as a commit, because offsets left staged would go out with the
+producer's next commit.
 
 Marker dispatch then splits by partition leader (from `assignment.json`
 via the broker `Coordinator`): **self-led partitions** get the
@@ -412,9 +414,16 @@ are flattened to the same key shape `OffsetCommit` uses and staged in
 the offset store's **pending layer keyed by `(group_id, producer_id)`**
 — invisible to `OffsetFetch` until `EndTxn(commit)` fires
 `commit_pending`; abort (or a reaper sweep) fires `discard_pending`.
-The pending layer is memory-only by design: staged offsets of an
-unfinished transaction dying with the broker is abort-equivalent, which
-is the correct outcome.
+They're written to the group's offset file before the answer, as Apache
+appends them to `__consumer_offsets`, so a restart or a coordinator move
+before `EndTxn` doesn't lose them (gh #317), and committing them moves them
+to the committed offsets in the same file write. They used to be kept in
+memory only: after a restart `EndTxn(commit)` answered 0 and committed the
+transaction's records without its offsets, so an `exactly_once_v2`
+application reprocessed its input and produced duplicates. A write that
+fails answers `COORDINATOR_NOT_AVAILABLE` (15) on the staged partitions, and
+one fenced by a newer coordinator `NOT_COORDINATOR` (16), as for
+`OffsetCommit`; the producer retries both.
 
 A topic or partition that doesn't exist answers `UNKNOWN_TOPIC_OR_PARTITION` (3)
 for that partition and isn't staged, as in Apache (gh #320).
@@ -433,9 +442,11 @@ for that partition and isn't staged, as in Apache (gh #320).
   `hash(group.id)` resolve to different brokers, the pending entry
   staged here is never materialised — the group replays from its last
   committed offset, which breaks exactly-once (duplicates, not loss)
-  for that group. Single-broker deployments and hash-coinciding cases
-  are complete; cross-broker completion is an open follow-up (tracked as
-  gh #340).
+  for that group. The entry stays in the group's file, and if the two
+  coordinators later land on one broker, the producer's next commit there
+  applies it along with its own offsets. Single-broker deployments and
+  hash-coinciding cases are complete; cross-broker completion is an open
+  follow-up (tracked as gh #340).
 
 **Source**: `crates/kaas-broker/src/handlers/txn_offset_commit.rs`
 (handler), `crates/kaas-codec/src/api/txn_offset_commit.rs` (codec),
@@ -443,9 +454,12 @@ for that partition and isn't staged, as in Apache (gh #320).
 `crates/kaas-coordinator/src/txn_state.rs` (`TxnOffsetHook` seam).
 
 **Verified by**: handler unit tests (pending staged and invisible until
-commit, `NOT_COORDINATOR` without a manager);
-`pending_invisible_to_fetch_until_commit_pending` and
-`discard_pending_drops_unmaterialised_offsets` in
+commit, `NOT_COORDINATOR` without a manager, a failed write answers 15,
+`staged_offsets_outlive_the_broker`);
+`pending_invisible_to_fetch_until_commit_pending`,
+`discard_pending_drops_unmaterialised_offsets` and
+`staged_offsets_outlive_the_store_that_staged_them` in
 `crates/kaas-coordinator/src/offset_store.rs`;
-`bins/kaas/tests/eos_v2.rs` (staged offsets across commit and abort);
+`bins/kaas/tests/eos_v2.rs` (staged offsets across commit and abort, and
+`staged_offsets_survive_a_restart_before_end_txn`);
 `scripts/kafka-txn-coordinator.sh` (ApiVersions advertisement).

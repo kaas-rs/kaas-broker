@@ -5,17 +5,20 @@
 //! rdkafka / franz-rs dependency — same convention as
 //! `tests/smoke.rs`).
 //!
-//! Two scenarios:
+//! Three scenarios:
 //!
 //! - `commit`: InitProducerId → AddPartitionsToTxn → Produce (txn
 //!   batch) → AddOffsetsToTxn → TxnOffsetCommit → EndTxn(commit).
 //!   Fetch with `isolation_level = 1` (read_committed) sees the
-//!   records, `AbortedTransactions[]` is empty.
+//!   records, `AbortedTransactions[]` is empty, and the group's
+//!   offset is committed.
 //! - `abort`: same up to and including AddOffsetsToTxn /
 //!   TxnOffsetCommit, then EndTxn(commit=false). Fetch with
 //!   `isolation_level = 1` sees `AbortedTransactions[]` populated
 //!   with the txn's `(producer_id, first_offset)` so the client
-//!   can filter.
+//!   can filter, and the staged offset is gone.
+//! - a broker restart between TxnOffsetCommit and EndTxn, either way
+//!   (gh #317).
 //!
 //! End-to-end check that workstreams A–G + gh #170 + gh #175 + gh
 //! #176 compose: the dispatcher routes keys 22, 24, 25, 26, 28;
@@ -56,8 +59,8 @@ use kaas_codec::primitives::{write_i16, write_i32, write_i64, write_i8};
 use kaas_codec::tagged;
 use kaas_codec::RequestHeader;
 use kaas_coordinator::{
-    offset_store::OffsetStore, FnLookup, LocalGroupSource, LocalTxnSource, Manager, TxnOffsetHook,
-    TxnStateStore,
+    offset_store::OffsetStore, FetchSpec, FnLookup, LocalGroupSource, LocalTxnSource, Manager,
+    TxnOffsetHook, TxnStateStore,
 };
 use kaas_protocol::{Dispatcher, ListenerConfig, Server, ServerConfigBuilder};
 use kaas_storage::{DiskStorageEngine, PartitionConfig, RealFs, StorageEngine};
@@ -94,12 +97,10 @@ fn build_test_broker(topic: &str, partitions: i32, data_dir: &std::path::Path) -
     ))
 }
 
-fn install_phase6_surface(broker: &Arc<Broker>) -> (tempfile::TempDir, Arc<Manager>) {
-    let tmp = tempfile::tempdir().unwrap();
-
+fn install_phase6_surface(broker: &Arc<Broker>, root: &std::path::Path) -> Arc<Manager> {
     // Consumer-group manager + offset store (needed by
     // TxnOffsetCommit's group-coord gate and the offset hook).
-    let offsets = Arc::new(OffsetStore::new(tmp.path()));
+    let offsets = Arc::new(OffsetStore::new(root));
     let lookup = Arc::new(FnLookup::new(|_| None));
     let manager = Manager::new(
         "kaas-eos",
@@ -111,7 +112,7 @@ fn install_phase6_surface(broker: &Arc<Broker>) -> (tempfile::TempDir, Arc<Manag
     broker.install_coord_manager(manager.clone());
 
     // Transactional state store + offset hook.
-    let cluster_dir = tmp.path().join("__cluster");
+    let cluster_dir = root.join("__cluster");
     std::fs::create_dir_all(&cluster_dir).unwrap();
     let txn_state = Arc::new(TxnStateStore::open(&cluster_dir, 0).unwrap());
     let hook: Arc<dyn TxnOffsetHook> = manager.clone();
@@ -122,7 +123,7 @@ fn install_phase6_surface(broker: &Arc<Broker>) -> (tempfile::TempDir, Arc<Manag
     // EndTxn same-broker fast path writes markers locally because
     // coord.leader_for returns None (treated as self).
 
-    (tmp, manager)
+    manager
 }
 
 fn build_dispatcher(broker: Arc<Broker>, listeners: &[ListenerEntry]) -> Arc<Dispatcher> {
@@ -388,13 +389,25 @@ struct Harness {
     cancel: CancellationToken,
     server_task: tokio::task::JoinHandle<()>,
     broker: Arc<Broker>,
-    _tmp: tempfile::TempDir,
-    _cluster_tmp: tempfile::TempDir,
-    _manager: Arc<Manager>,
+    manager: Arc<Manager>,
+    tmp: tempfile::TempDir,
+    cluster_tmp: tempfile::TempDir,
 }
 
 impl Harness {
     async fn boot(topic: &str) -> Self {
+        // One tempdir holds the disk engine's segments, the other the
+        // cluster state (txn_state, offsets, etc.). They live as long as
+        // the harness, and across a restart.
+        Self::boot_in(
+            topic,
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        )
+        .await
+    }
+
+    async fn boot_in(topic: &str, tmp: tempfile::TempDir, cluster_tmp: tempfile::TempDir) -> Self {
         let listeners = vec![ListenerEntry {
             name: "internal".to_owned(),
             addr: "127.0.0.1:0".to_owned(),
@@ -403,12 +416,8 @@ impl Harness {
             authentication_type: None,
             oauth: None,
         }];
-        // One tempdir holds both the disk engine's segments and the
-        // cluster dir (txn_state, offsets, etc.). Lives for the
-        // harness's lifetime via Harness._tmp.
-        let tmp = tempfile::tempdir().unwrap();
         let broker = build_test_broker(topic, 1, tmp.path());
-        let (cluster_tmp, manager) = install_phase6_surface(&broker);
+        let manager = install_phase6_surface(&broker, cluster_tmp.path());
         let dispatcher = build_dispatcher(broker.clone(), &listeners);
 
         let server = Server::new(
@@ -432,24 +441,48 @@ impl Harness {
             cancel,
             server_task,
             broker,
-            _tmp: tmp,
-            _cluster_tmp: cluster_tmp,
-            _manager: manager,
+            manager,
+            tmp,
+            cluster_tmp,
         }
     }
 
-    async fn shutdown(mut self) {
+    /// Stop this broker and start another on the same volumes, so nothing
+    /// held in memory survives.
+    async fn restart(self, topic: &str) -> Self {
+        let (tmp, cluster_tmp) = self.stop().await;
+        Self::boot_in(topic, tmp, cluster_tmp).await
+    }
+
+    async fn stop(mut self) -> (tempfile::TempDir, tempfile::TempDir) {
         drop(self.sock);
         self.cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.server_task).await;
         self.broker.engine.drain().await.unwrap();
+        (self.tmp, self.cluster_tmp)
+    }
+
+    async fn shutdown(self) {
+        self.stop().await;
+    }
+
+    /// The offset `group` has committed on `topic`/0, or -1.
+    fn committed_offset(&self, group: &str, topic: &str) -> i64 {
+        let spec = FetchSpec {
+            topic: topic.to_owned(),
+            partitions: vec![0],
+        };
+        self.manager
+            .offset_fetch(group, std::slice::from_ref(&spec))
+            .unwrap()
+            .0[&kaas_coordinator::offset_key(topic, 0)]
     }
 }
 
-async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
-    let topic = "events";
-    let mut h = Harness::boot(topic).await;
-
+/// InitProducerId, AddPartitionsToTxn for `topic`/0, a transactional batch of
+/// 3 records there, AddOffsetsToTxn for g1, and TxnOffsetCommit staging
+/// `offset` for g1 on `topic`/0. Answers the producer id and epoch.
+async fn begin_txn_and_stage_offset(h: &mut Harness, topic: &str, offset: i64) -> (i64, i16) {
     // 1. InitProducerId(transactional_id=tx-1) → (pid, 0).
     let resp = send(&mut h.sock, &init_producer_id_request(1, "tx-1", 60_000)).await;
     let body = skip_response_header(&resp, HeaderVersion::V1);
@@ -460,7 +493,7 @@ async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
     let pid = init.producer_id;
     let epoch = init.producer_epoch;
 
-    // 2. AddPartitionsToTxn for events/0.
+    // 2. AddPartitionsToTxn for topic/0.
     let resp = send(
         &mut h.sock,
         &add_partitions_to_txn_request(2, "tx-1", pid, epoch, topic, &[0]),
@@ -474,7 +507,7 @@ async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
         }
     }
 
-    // 3. Produce a transactional batch (3 records) on events/0.
+    // 3. Produce a transactional batch (3 records) on topic/0.
     let batch = build_txn_batch(pid, epoch, 3);
     let resp = send(
         &mut h.sock,
@@ -497,10 +530,10 @@ async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
     let aot = add_offsets_to_txn::decode_response(&mut Bytes::copy_from_slice(body), 3).unwrap();
     assert_eq!(aot.error_code, 0, "AddOffsetsToTxn err: {aot:?}");
 
-    // 5. TxnOffsetCommit: stage offset 3 for g1 on events/0.
+    // 5. TxnOffsetCommit: stage `offset` for g1 on topic/0.
     let resp = send(
         &mut h.sock,
-        &txn_offset_commit_request(5, "tx-1", "g1", pid, epoch, topic, 0, 3),
+        &txn_offset_commit_request(5, "tx-1", "g1", pid, epoch, topic, 0, offset),
     )
     .await;
     let body = skip_response_header(&resp, HeaderVersion::V1);
@@ -510,18 +543,35 @@ async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
             assert_eq!(pr.error_code, 0, "TxnOffsetCommit err: {pr:?}");
         }
     }
+    (pid, epoch)
+}
+
+async fn end_txn(h: &mut Harness, pid: i64, epoch: i16, commit: bool) -> i16 {
+    let resp = send(&mut h.sock, &end_txn_request(6, "tx-1", pid, epoch, commit)).await;
+    let body = skip_response_header(&resp, HeaderVersion::V1);
+    end_txn::decode_response(&mut Bytes::copy_from_slice(body), 3)
+        .unwrap()
+        .error_code
+}
+
+async fn fetch_read_committed(h: &mut Harness, topic: &str) -> fetch::Response {
+    let resp = send(&mut h.sock, &fetch_v12_request(7, topic, 0, 0, 1)).await;
+    let body = skip_response_header(&resp, HeaderVersion::V1);
+    fetch::decode_response(&mut Bytes::copy_from_slice(body), 12).unwrap()
+}
+
+async fn run_txn_through_commit_or_abort(commit: bool) -> fetch::Response {
+    let topic = "events";
+    let mut h = Harness::boot(topic).await;
+    let (pid, epoch) = begin_txn_and_stage_offset(&mut h, topic, 3).await;
 
     // 6. EndTxn(commit | abort). Same-broker fast path appends the
     //    control batch immediately + fires the offset hook.
-    let resp = send(&mut h.sock, &end_txn_request(6, "tx-1", pid, epoch, commit)).await;
-    let body = skip_response_header(&resp, HeaderVersion::V1);
-    let et = end_txn::decode_response(&mut Bytes::copy_from_slice(body), 3).unwrap();
-    assert_eq!(et.error_code, 0, "EndTxn err: {et:?}");
+    assert_eq!(end_txn(&mut h, pid, epoch, commit).await, 0, "EndTxn err");
+    assert_eq!(h.committed_offset("g1", topic), if commit { 3 } else { -1 });
 
     // 7. Fetch with isolation_level = 1 (read_committed).
-    let resp = send(&mut h.sock, &fetch_v12_request(7, topic, 0, 0, 1)).await;
-    let body = skip_response_header(&resp, HeaderVersion::V1);
-    let fr = fetch::decode_response(&mut Bytes::copy_from_slice(body), 12).unwrap();
+    let fr = fetch_read_committed(&mut h, topic).await;
     h.shutdown().await;
     fr
 }
@@ -568,4 +618,39 @@ async fn eos_abort_path_populates_aborted_transactions() {
         part.last_stable_offset, part.high_watermark,
         "after abort marker lands, no in-flight txn → LSO == HWM"
     );
+}
+
+/// gh #317: the broker restarts between TxnOffsetCommit and EndTxn. The
+/// staged offsets used to live in memory only, so EndTxn(commit) answered 0
+/// and the offset read -1: the transaction's output was committed and its
+/// input offsets lost, and an `exactly_once_v2` app reprocessed and
+/// duplicated.
+#[tokio::test]
+async fn staged_offsets_survive_a_restart_before_end_txn() {
+    for commit in [true, false] {
+        let topic = "events";
+        let mut h = Harness::boot(topic).await;
+        let (pid, epoch) = begin_txn_and_stage_offset(&mut h, topic, 777).await;
+        assert_eq!(h.committed_offset("g1", topic), -1, "staged offsets showed");
+
+        let mut h = h.restart(topic).await;
+        assert_eq!(end_txn(&mut h, pid, epoch, commit).await, 0, "EndTxn err");
+        let want = if commit { 777 } else { -1 };
+        assert_eq!(h.committed_offset("g1", topic), want, "commit={commit}");
+        assert!(
+            h.manager.offsets.pending_for("g1", pid).is_none(),
+            "the settled offsets are still staged"
+        );
+
+        let fr = fetch_read_committed(&mut h, topic).await;
+        let part = &fr.responses[0].partitions[0];
+        assert_eq!(part.error_code, 0, "fetch err: {part:#?}");
+        assert_eq!(part.last_stable_offset, part.high_watermark);
+        assert_eq!(part.aborted_transactions.len(), usize::from(!commit));
+
+        // And a later restart reads the same answer off the disk.
+        let h = h.restart(topic).await;
+        assert_eq!(h.committed_offset("g1", topic), want, "commit={commit}");
+        h.shutdown().await;
+    }
 }

@@ -5,6 +5,8 @@
 //! are **not** visible to `OffsetFetch` until the txn coordinator
 //! fires the offset hook from `EndTxn(commit = true)` — see
 //! [`OffsetStore::store_pending`] / `commit_pending` / `discard_pending`.
+//! They are written to the group's offset file before this answers, so
+//! a restart before `EndTxn` doesn't lose them (gh #317).
 //!
 //! Routing: this handler runs on the **group** coordinator (not the
 //! txn coordinator). `EndTxn`'s offset hook fires on the txn
@@ -33,6 +35,7 @@ use crate::broker::Broker;
 
 const ERR_INVALID_GROUP_ID: i16 = 24;
 const ERR_UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const ERR_COORDINATOR_NOT_AVAILABLE: i16 = 15;
 const ERR_NOT_COORDINATOR: i16 = 16;
 const ERR_TOPIC_AUTHZ_FAILED: i16 = 29;
 const ERR_GROUP_AUTHZ_FAILED: i16 = 30;
@@ -138,14 +141,22 @@ impl Handler for TxnOffsetCommitHandler {
                 }
             }
         }
-        if !offsets.is_empty() {
-            mgr.offsets.store_pending_with_metadata(
-                &req.group_id,
-                req.producer_id,
-                offsets,
-                metadata,
-            );
-        }
+        // Staging writes the group's file, so a restart before EndTxn finds the
+        // offsets (gh #317): an fsync behind the group's write lock, off the
+        // scheduler workers (gh #328). A failure answers as OffsetCommit's
+        // does, and the producer retries.
+        let group_error = if offsets.is_empty() {
+            0
+        } else {
+            let group_id = req.group_id.clone();
+            let producer_id = req.producer_id;
+            self.broker
+                .coordinator_io(move || {
+                    mgr.txn_offset_commit(&group_id, producer_id, offsets, metadata)
+                })
+                .await
+                .unwrap_or(ERR_COORDINATOR_NOT_AVAILABLE)
+        };
 
         write_response(version, &req, |topic, partition| {
             if denied.contains(topic) {
@@ -153,7 +164,7 @@ impl Handler for TxnOffsetCommitHandler {
             } else if !known(topic, partition) {
                 ERR_UNKNOWN_TOPIC_OR_PARTITION
             } else {
-                0
+                group_error
             }
         })
     }
@@ -497,6 +508,46 @@ mod tests {
         let pending = mgr.offsets.pending_for("g1", 42).expect("pending entry");
         assert_eq!(pending.get(&offset_key("t", 0)), Some(&100));
         assert_eq!(pending.get(&offset_key("t", 1)), Some(&200));
+    }
+
+    /// gh #317: staged offsets are on disk before the answer, so a broker that
+    /// restarts before EndTxn still commits them.
+    #[tokio::test]
+    async fn staged_offsets_outlive_the_broker() {
+        let (tmp, b, _mgr) = broker_with_manager_and_auth(Arc::new(kaas_auth::AllowAllAuthorizer));
+        let h = TxnOffsetCommitHandler::new(b);
+        let resp = call(&h, &request_for(vec![topic("t")])).await;
+        assert_eq!(resp.topics[0].partitions[0].error_code, 0);
+
+        let restarted = OffsetStore::new(tmp.path());
+        assert_eq!(
+            restarted.pending_for("g1", 42),
+            Some(HashMap::from([(offset_key("t", 0), 7)]))
+        );
+        restarted.commit_pending("g1", 42).unwrap();
+        let spec = kaas_coordinator::FetchSpec {
+            topic: "t".to_owned(),
+            partitions: vec![0],
+        };
+        let got = OffsetStore::new(tmp.path()).fetch("g1", std::slice::from_ref(&spec));
+        assert_eq!(got.get(&offset_key("t", 0)), Some(&7));
+    }
+
+    /// gh #317: a staging write that fails isn't acked. The producer would
+    /// commit the transaction without its offsets; 15 makes it retry.
+    #[tokio::test]
+    async fn a_staging_write_that_fails_answers_15() {
+        let (tmp, b, mgr) = broker_with_manager_and_auth(Arc::new(kaas_auth::AllowAllAuthorizer));
+        std::fs::write(tmp.path().join("__consumer_offsets"), b"a file").unwrap();
+        let h = TxnOffsetCommitHandler::new(b);
+        let resp = call(&h, &request_for(vec![topic("t"), topic("nope")])).await;
+        let codes: Vec<i16> = resp
+            .topics
+            .iter()
+            .map(|t| t.partitions[0].error_code)
+            .collect();
+        assert_eq!(codes, [ERR_COORDINATOR_NOT_AVAILABLE, 3]);
+        assert!(mgr.offsets.pending_for("g1", 42).is_none());
     }
 
     #[tokio::test]

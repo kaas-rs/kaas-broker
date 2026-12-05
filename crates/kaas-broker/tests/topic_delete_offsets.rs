@@ -186,7 +186,10 @@ async fn a_commit_queued_behind_the_purge_leaves_nothing_behind() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_commit_queued_behind_the_purge_writes_nothing() {
     let c = cluster();
-    c.mgr.offsets.store_pending(GROUP, PID, one(TOPIC, 7));
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(TOPIC, 7))
+        .unwrap();
     let (release, holder) = hold_the_group_lock(&c).await;
     let (purged, purge) = queue_the_purge(&c).await;
 
@@ -213,8 +216,14 @@ async fn a_staged_commit_queued_behind_the_purge_writes_nothing() {
 async fn an_offset_staged_after_the_delete_is_refused() {
     let c = cluster();
     c.broker.topics.remove(TOPIC);
-    c.mgr.offsets.store_pending(GROUP, PID, one(TOPIC, 7));
-    c.mgr.offsets.store_pending(GROUP, PID, one(OTHER, 8));
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(TOPIC, 7))
+        .unwrap();
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(OTHER, 8))
+        .unwrap();
     c.broker.topics.insert(TopicMeta {
         name: TOPIC.to_owned(),
         partition_count: 1,
@@ -235,8 +244,14 @@ async fn an_offset_staged_after_the_delete_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_offset_on_a_deleted_topic_is_never_committed() {
     let c = cluster();
-    c.mgr.offsets.store_pending(GROUP, PID, one(TOPIC, 7));
-    c.mgr.offsets.store_pending(GROUP, PID, one(OTHER, 8));
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(TOPIC, 7))
+        .unwrap();
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(OTHER, 8))
+        .unwrap();
 
     c.broker.topics.remove(TOPIC);
     c.broker.forget_deleted_topic(TOPIC).await;
@@ -259,7 +274,10 @@ async fn a_staged_offset_on_a_deleted_topic_is_never_committed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_offset_does_not_survive_a_recreate() {
     let c = cluster();
-    c.mgr.offsets.store_pending(GROUP, PID, one(TOPIC, 7));
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(TOPIC, 7))
+        .unwrap();
 
     c.broker.topics.remove(TOPIC);
     c.broker.forget_deleted_topic(TOPIC).await;
@@ -283,7 +301,10 @@ async fn an_ordinary_commit_still_lands() {
     let c = cluster();
     assert_eq!(c.mgr.offset_commit(GROUP, one(TOPIC, 3), HashMap::new()), 0);
     assert_eq!(committed(&c, TOPIC), 3);
-    c.mgr.offsets.store_pending(GROUP, PID, one(TOPIC, 4));
+    c.mgr
+        .offsets
+        .store_pending(GROUP, PID, one(TOPIC, 4))
+        .unwrap();
     c.mgr.offsets.commit_pending(GROUP, PID).unwrap();
     assert_eq!(committed(&c, TOPIC), 4);
 }

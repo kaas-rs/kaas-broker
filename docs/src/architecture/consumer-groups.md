@@ -135,7 +135,8 @@ non-coordinator broker is never visible to clients.
   the materialized state.
 - **Transactional offsets** are staged in a pending layer keyed by
   `(group ID, producer ID)` and only become visible to `OffsetFetch`
-  when the transaction commits — see
+  when the transaction commits. They're kept in the group's file too,
+  so they survive a restart or a coordinator move (gh #317) — see
   [Transactions & idempotence](./transactions.md).
 
 ## Writing offsets
